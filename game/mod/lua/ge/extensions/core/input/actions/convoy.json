@@ -1,0 +1,4 @@
+{
+"convoyMenu" :{"cat":"menu", "order": 900, "ctx": "tlua", "onDown": "if convoy then convoy.menu() end", "title": "Convoy menu", "desc": "Opens the lobby menu: players, games and maps" },
+"convoyChat" :{"cat":"menu", "order": 901, "ctx": "tlua", "onDown": "if convoy then convoy.chat() end", "title": "Convoy chat", "desc": "Writes a message to everyone in the lobby" }
+}

@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Convoy for BeamNG.drive</title>
+<meta name="description" content="Open a BeamNG.drive lobby in one click. Friends join with a link.">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #15181a; color: #f1f2ee; font: 18px/1.5 "Segoe UI", system-ui, sans-serif; }
+  main { width: min(440px, calc(100vw - 40px)); padding: 40px 0; }
+  h1, .plate, a.main { font-family: Bahnschrift, "DIN Alternate", "Segoe UI", sans-serif; }
+  h1 { font-size: 40px; line-height: 1.1; margin: 0 0 12px; text-wrap: balance; }
+  p { margin: 0 0 20px; color: #c3c8c6; }
+  .plate { background: #f4f4ec; color: #15181a; border-radius: 10px; box-shadow: inset 0 0 0 4px #f4f4ec, inset 0 0 0 7px #15181a; padding: 18px; margin: 0 0 18px; font-size: clamp(32px, 10vw, 46px); font-weight: 700; text-align: center; letter-spacing: .06em; }
+  a.main { display: block; padding: 14px; border-radius: 8px; background: #f7c843; color: #15181a; text-align: center; text-decoration: none; font-weight: 600; margin-bottom: 14px; }
+  a.main.quiet { background: #30363a; color: #f1f2ee; }
+  a:focus-visible { outline: 3px solid #fff; outline-offset: 3px; }
+  small { color: #9aa1a4; font-size: 14px; }
+  [hidden] { display: none; }
+</style>
+</head>
+<body>
+<main>
+  <section id="invite" hidden>
+    <h1>You are invited to a BeamNG lobby</h1>
+    <div class="plate" id="code"></div>
+    <a class="main" id="open">Open in Convoy</a>
+    <p>Nothing happened? Install Convoy first, then press the button again.</p>
+  </section>
+  <section id="plain">
+    <h1>Convoy for BeamNG.drive</h1>
+    <p>Open a lobby in one click and send your friends a link. No accounts and no server to rent.</p>
+  </section>
+  <a class="main" id="get" href="https://github.com/loganistakenn-star/convoy/releases/latest/download/Convoy-Setup.exe">Download for Windows</a>
+  <small>Windows may warn that the publisher is unknown, because the installer is not signed. Convoy is a fan project and is not made by BeamNG.</small>
+</main>
+<script>
+  // The code stays after the # sign, so it is never sent to this website.
+  const m = /^#([A-Z2-9]{4}-[A-Z2-9]{4})$/i.exec(location.hash);
+  if (m) {
+    const code = m[1].toUpperCase(), url = 'convoy://join/' + code;
+    document.getElementById('code').textContent = code;
+    document.getElementById('open').href = url;
+    document.getElementById('invite').hidden = false;
+    document.getElementById('plain').hidden = true;
+    document.getElementById('get').classList.add('quiet');
+    location.href = url;
+  }
+</script>
+</body>
+</html>

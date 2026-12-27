@@ -1,0 +1,23 @@
+# Joins a lobby from GitHub's network, to prove two different networks can connect.
+# Only use a throwaway lobby code here: the log is public.
+name: Join from another network
+on:
+  workflow_dispatch:
+    inputs:
+      code: { description: Lobby code, required: true }
+      relay: { description: Force the backup route, type: boolean, default: false }
+permissions:
+  contents: read
+jobs:
+  join:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - run: npm ci --omit=dev
+      - run: node test/tools/far-friend.js
+        env:
+          CODE: ${{ inputs.code }}
+          CONVOY_FORCE_RELAY: ${{ inputs.relay && '1' || '' }}

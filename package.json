@@ -1,0 +1,78 @@
+{
+  "name": "convoy",
+  "productName": "Convoy",
+  "version": "1.1.0",
+  "description": "One-click multiplayer lobbies for BeamNG.drive",
+  "author": "Convoy",
+  "main": "src/main.js",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test test/*.test.js",
+    "build": "npm run relay && electron-builder --win nsis --publish never",
+    "relay": "node -e \"const c=require('cloudflared');c.install(c.bin)\""
+  },
+  "build": {
+    "appId": "app.convoy.lobby",
+    "files": [
+      "src/**",
+      "ui/**",
+      "game/**",
+      "package.json"
+    ],
+    "asarUnpack": [
+      "**/*.node",
+      "game/**"
+    ],
+    "win": {
+      "target": "nsis",
+      "icon": "ui/icon.png",
+      "signAndEditExecutable": true
+    },
+    "npmRebuild": false,
+    "nsis": {
+      "oneClick": true,
+      "perMachine": false,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "runAfterFinish": true,
+      "artifactName": "Convoy-Setup.exe"
+    },
+    "publish": {
+      "provider": "github",
+      "owner": "loganistakenn-star",
+      "repo": "convoy",
+      "releaseType": "release"
+    },
+    "extraResources": [
+      {
+        "from": "node_modules/cloudflared/bin/cloudflared.exe",
+        "to": "cloudflared.exe"
+      }
+    ],
+    "protocols": [
+      {
+        "name": "Convoy invite",
+        "schemes": [
+          "convoy"
+        ]
+      }
+    ]
+  },
+  "dependencies": {
+    "electron-updater": "^6.8.11",
+    "mqtt": "^5.18.1",
+    "node-datachannel": "^0.33.7",
+    "ws": "^8.23.4",
+    "yauzl": "^3.4.0"
+  },
+  "devDependencies": {
+    "cloudflared": "^0.9.0",
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0",
+    "luaparse": "^0.3.1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/loganistakenn-star/convoy.git"
+  }
+}

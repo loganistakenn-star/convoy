@@ -1,0 +1,8 @@
+{
+  "devicetype":"keyboard",
+  "version":1,
+  "bindings":[
+    {"action":"convoyMenu", "control":"f9"},
+    {"action":"convoyChat", "control":"y"}
+  ]
+}
