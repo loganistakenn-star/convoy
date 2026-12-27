@@ -9,10 +9,13 @@ const { Guest } = require('../../src/tunnel');
   await g.open(process.env.CODE); const t = Date.now(); await g.lookup(); await g.connect();
   console.log(`connected ${g.relay ? 'through the backup route' : 'directly'} after ${Date.now() - t} ms`);
   console.log(`::notice::${facts.strict ? 'strict' : 'normal'} network, ${g.relay ? 'backup route' : 'direct'}, ${Date.now() - t} ms`);
-  const lat = []; g.onMove = b => lat.push(performance.now() - b.readDoubleLE(8));
-  for (let i = 0; i < 1200; i++) { const b = Buffer.alloc(96); b[0] = 1; b.writeDoubleLE(performance.now(), 8); g.move(b); await new Promise(r => setTimeout(r, 16)); }
-  await new Promise(r => setTimeout(r, 1500)); lat.sort((a, b) => a - b); const at = q => lat[Math.floor(lat.length * q)]?.toFixed(0);
-  console.log(`movement: ${lat.length} of 1200 came back, there and back median ${at(.5)} ms, 95% ${at(.95)} ms, worst ${at(.999)} ms`);
-  const t1 = Date.now(), f = Buffer.from(await (await fetch(`http://127.0.0.1:${g.port}/0`)).arrayBuffer());
-  console.log(`file: ${(f.length / 1e6).toFixed(0)} MB in ${Date.now() - t1} ms`); g.close(); setTimeout(() => process.exit(lat.length > 1000 ? 0 : 1), 500);
+  // Movement alone first, then movement while a file downloads: the download must not make cars lag.
+  const calm = [], busy = []; let sent = 0, lat = calm; g.onMove = b => lat.push(performance.now() - b.readDoubleLE(8));
+  const pump = setInterval(() => { for (let i = 0; i < 2; i++) { const b = Buffer.alloc(96); b[0] = 1; b.writeDoubleLE(performance.now(), 8); g.move(b); sent++; } }, 33);
+  await new Promise(r => setTimeout(r, 8000)); lat = busy; const t1 = Date.now();
+  const f = Buffer.from(await (await fetch(`http://127.0.0.1:${g.port}/0`)).arrayBuffer()), took = Date.now() - t1;
+  clearInterval(pump); await new Promise(r => setTimeout(r, 1500));
+  const line = a => { a.sort((x, y) => x - y); const at = q => a[Math.floor(a.length * q)]?.toFixed(0); return `${at(.5)} ms median, ${at(.95)} ms 95%, ${at(.999)} ms worst`; };
+  console.log(`::notice::there and back: driving ${line(calm)}; while downloading ${line(busy)}; ${calm.length + busy.length} of ${sent} came back; ${(f.length / 1e6).toFixed(0)} MB in ${took} ms`);
+  g.close(); setTimeout(() => process.exit(calm.length + busy.length > sent * .9 ? 0 : 1), 500);
 })().catch(e => { console.log('FAILED', e.message); process.exit(1); });

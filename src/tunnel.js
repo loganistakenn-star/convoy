@@ -12,8 +12,8 @@ const { RelayHost, dial } = require('./relay');
 const log = require('./log');
 
 const STUN = ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478'];
-const CHUNK = 32 * 1024;
-const HIGH = 1024 * 1024, LOW = 256 * 1024;  // slow a download down past this much queued data
+const CHUNK = 8 * 1024;
+const HIGH = 256 * 1024, LOW = 64 * 1024;    // slow a download down past this much queued data
 const UDP_BACKLOG = 96 * 1024;               // drop stale movement data instead of building lag
 const MAX_STREAMS = 16;
 const VERSION = 3;
@@ -53,37 +53,79 @@ function settle(owner, state, gone) {
   else if (state === 'disconnected') owner.grace = setTimeout(gone, 8000);
 }
 
+// Keeps downloads from filling up the internet connection, which would make every car lag.
+// While files flow, the ping is measured often: when it climbs, files go slower.
+class Pace {
+  constructor() { this.rate = 400e3; this.next = 0; this.best = Infinity; this.users = 0; }
+  // How long to wait before the next piece may leave.
+  wait() { return this.next - performance.now(); }
+  spend(n) { this.next = Math.max(this.next, performance.now() - 20) + n / this.rate * 1000; }
+  start(p) {
+    if (this.users++) return;
+    this.asked = 0;
+    this.timer = setInterval(() => {
+      if (this.asked && performance.now() - this.asked > 600) { this.asked = 0; this.slower(); }
+      if (!this.asked) this.asked = performance.now();
+      ask(p.udp);
+    }, 200);
+  }
+  stop() { if (!--this.users) clearInterval(this.timer); }
+  slower() { this.rate = Math.max(40e3, this.rate * 0.7); }
+  heard(ms) {
+    this.best = Math.min(this.best, ms);
+    this.asked = 0;
+    if (!this.users) return;
+    if (ms > this.best + 35) this.slower(); else this.rate = Math.min(60e6, this.rate * 1.1);
+  }
+}
+
 // Joins a TCP socket and a data channel together.
-function pipeTcp(sock, dc) {
+function pipeTcp(sock, dc, pace) {
   sock.setNoDelay(true);
-  let closed = false;
-  const early = [];
+  let closed = false, timer = null, queued = 0;
+  const queue = [];
   const end = () => {
     if (closed) return;
     closed = true;
+    clearTimeout(timer);
     sock.destroy();
     try { dc.close(); } catch {}
   };
-  const push = data => {
+  const pump = () => {
+    if (closed || timer) return;
     try {
-      for (let i = 0; i < data.length; i += CHUNK) dc.sendMessageBinary(Buffer.from(data.subarray(i, i + CHUNK)));
-      if (dc.bufferedAmount() > HIGH) sock.pause();
+      if (!dc.isOpen()) return;
+      while (queue.length) {
+        if (dc.bufferedAmount() > HIGH) return; // carries on when the channel has drained
+        const ms = pace ? pace.wait() : 0;
+        if (ms > 1) { timer = setTimeout(() => { timer = null; pump(); }, ms); return; }
+        const b = queue.shift();
+        queued -= b.length;
+        dc.sendMessageBinary(b);
+        if (pace) pace.spend(b.length);
+        if (queued < LOW) sock.resume();
+      }
     } catch { end(); }
   };
   dc.setBufferedAmountLowThreshold(LOW);
-  dc.onBufferedAmountLow(() => { if (!closed) sock.resume(); });
-  dc.onMessage(m => { if (!closed) sock.write(typeof m === 'string' ? Buffer.from(m) : Buffer.from(m)); });
+  dc.onBufferedAmountLow(pump);
+  dc.onMessage(m => { if (!closed) sock.write(Buffer.from(m)); });
   dc.onClosed(end);
   dc.onError(end);
-  dc.onOpen(() => { for (const d of early.splice(0)) push(d); });
-  sock.on('data', d => { dc.isOpen() ? push(d) : early.push(d); });
+  dc.onOpen(pump);
+  sock.on('data', d => {
+    for (let i = 0; i < d.length; i += CHUNK) queue.push(Buffer.from(d.subarray(i, i + CHUNK)));
+    queued += d.length;
+    if (queued > HIGH) sock.pause();
+    pump();
+  });
   sock.on('error', end);
   // Let the last bytes leave before closing the channel.
   sock.on('close', () => {
     const wait = (n = 0) => {
       let left = 0;
-      try { left = dc.isOpen() ? dc.bufferedAmount() : 0; } catch {}
-      left && n < 100 ? setTimeout(wait, 50, n + 1) : setTimeout(end, 50);
+      try { left = dc.isOpen() ? queued + dc.bufferedAmount() : 0; } catch {}
+      left && !closed && n < 600 ? setTimeout(wait, 50, n + 1) : setTimeout(end, 50);
     };
     wait();
   });
@@ -125,7 +167,7 @@ class Host extends EventEmitter {
     const pc = new ndc.PeerConnection('host', {
       iceServers: STUN, enableIceUdpMux: true, portRangeBegin: this.udpPort, portRangeEnd: this.udpPort,
     });
-    const p = { id: m.from, pc, name: '', ping: null, streams: 0, ends: new Set(), udp: null };
+    const p = { id: m.from, pc, name: '', ping: null, streams: 0, ends: new Set(), udp: null, pace: new Pace() };
     this.peers.set(p.id, p);
     p.timeout = setTimeout(() => { if (!p.ctl) this._drop(p); }, 30000);
     pc.onStateChange(s => settle(p, s, () => this._drop(p)));
@@ -154,7 +196,7 @@ class Host extends EventEmitter {
   }
   _relayed(id, wire) {
     log('a friend is on the backup route');
-    const p = { id, pc: wire, name: '', ping: null, streams: 0, ends: new Set(), udp: null, relay: true };
+    const p = { id, pc: wire, name: '', ping: null, streams: 0, ends: new Set(), udp: null, pace: new Pace(), relay: true };
     this.peers.set(id, p);
     p.timeout = setTimeout(() => { if (!p.ctl) this._drop(p); }, 30000);
     wire.onDataChannel(dc => this._channel(p, dc));
@@ -179,14 +221,15 @@ class Host extends EventEmitter {
         b = Buffer.from(b);
         const ms = answer(dc, b);
         if (ms === null) this.onMove && this.onMove(p, b);
-        else if (ms >= 0) { p.ping = ms; this.emit('peers'); }
+        else if (ms >= 0) { p.ping = ms; p.pace.heard(ms); this.emit('peers'); }
       });
     } else if (label === 'tcp' && p.streams < MAX_STREAMS) {
       p.streams++;
       const sock = net.connect(this.filePort, '127.0.0.1');
-      const end = pipeTcp(sock, dc);
+      const end = pipeTcp(sock, dc, p.pace);
       p.ends.add(end);
-      sock.once('close', () => { p.streams--; p.ends.delete(end); });
+      p.pace.start(p);
+      sock.once('close', () => { p.streams--; p.ends.delete(end); p.pace.stop(); });
     } else dc.close();
   }
 
