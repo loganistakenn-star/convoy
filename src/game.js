@@ -106,21 +106,24 @@ async function library(cache) {
 }
 
 // Puts Convoy's own mod in the game and makes sure it, and the lobby's mods, are switched on.
-function installMod(source, token, port, running, wanted = []) {
+// The mod carries a copy of this app's window, which the game shows as its Convoy screen.
+const walk = (d, at = '') => fs.readdirSync(path.join(d, at), { withFileTypes: true }).flatMap(e => e.isDirectory() ? walk(d, path.join(at, e.name)) : [path.join(at, e.name)]);
+function installMod(source, token, port, running, wanted = [], ui = path.join(__dirname, '..', 'ui')) {
   const { user } = locate();
   if (!user) return;
-  const to = path.join(user, 'mods', 'unpacked', 'convoy');
-  const files = ['scripts/convoy/modScript.lua', 'lua/ge/extensions/convoy.lua', 'lua/vehicle/extensions/convoyCar.lua',
-    'lua/ge/extensions/core/input/actions/convoy.json', 'settings/inputmaps/keyboard_convoy.json', 'ui/convoy/overlay.js'];
-  if (!running) fs.rmSync(to, { recursive: true, force: true });
-  for (const rel of files) {
-    const text = fs.readFileSync(path.join(source, rel), 'utf8').replace('@TOKEN@', token).replace('@PORT@', port);
+  const to = path.join(user, 'mods', 'unpacked', 'convoy'), want = new Set();
+  const put = (rel, data) => {
     const f = path.join(to, rel);
-    if (read(f) === text) continue;
+    want.add(path.resolve(f).toLowerCase());
+    try { if (fs.readFileSync(f).equals(data)) return; } catch {}
     fs.mkdirSync(path.dirname(f), { recursive: true });
-    fs.writeFileSync(f, text);
-  }
+    fs.writeFileSync(f, data);
+  };
+  for (const rel of walk(source)) put(rel, Buffer.from(fs.readFileSync(path.join(source, rel), 'utf8').replace('@TOKEN@', token).replace('@PORT@', port)));
+  for (const rel of walk(ui)) put(path.join('ui/convoy/app', rel), fs.readFileSync(path.join(ui, rel)));
   if (running) return;
+  // Anything left from an older version goes, except the map pictures.
+  for (const rel of walk(to)) if (!want.has(path.resolve(to, rel).toLowerCase()) && !/^ui[\\/]convoy[\\/]maps[\\/]/.test(rel)) fs.rmSync(path.join(to, rel), { force: true });
   const dbFile = path.join(user, 'mods', 'db.json');
   try {
     const db = JSON.parse(read(dbFile));
@@ -130,6 +133,24 @@ function installMod(source, token, port, running, wanted = []) {
     fs.writeFileSync(dbFile + '.convoy', JSON.stringify(db, null, 2));
     fs.renameSync(dbFile + '.convoy', dbFile);
   } catch {}
+}
+
+// Small pictures of the maps, for the lists here and for the screen inside the game.
+async function pictures(maps, cache, shrink, share) {
+  const { user } = locate(), dir = share && user && path.join(user, 'mods', 'unpacked', 'convoy', 'ui', 'convoy', 'maps');
+  for (const m of maps) {
+    if (!m.image) continue;
+    const small = path.join(cache, path.basename(m.image).replace(/\.\w+$/, '') + '-small.jpg');
+    try {
+      if (!fs.existsSync(small)) { fs.writeFileSync(small, shrink(m.image, 520)); await new Promise(r => setTimeout(r)); }
+      m.thumb = small;
+      if (!dir) continue;
+      const pic = path.basename(small), big = pic.replace('-small', '');
+      fs.mkdirSync(dir, { recursive: true });
+      if (!fs.existsSync(path.join(dir, pic))) fs.copyFileSync(small, path.join(dir, pic));
+      if (!fs.existsSync(path.join(dir, big))) fs.writeFileSync(path.join(dir, big), shrink(m.image, 1400));
+    } catch {}
+  }
 }
 
 // Gets the lobby's mods from the host, skipping any already installed here.
@@ -190,4 +211,4 @@ function launch() {
   p.on('error', () => {});
   p.unref();
 }
-module.exports = { locate, library, installMod, fetchMods, kept, clearBorrowed, running, launch };
+module.exports = { locate, library, installMod, pictures, fetchMods, kept, clearBorrowed, running, launch };

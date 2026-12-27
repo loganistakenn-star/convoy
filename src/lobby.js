@@ -168,6 +168,7 @@ class HostLobby extends EventEmitter {
   }
   _flush(p) { const box = this.outbox.get(p); this.outbox.delete(p); if (box) this.host.move(p, box.length > 1 ? Buffer.concat(box) : box[0]); }
   _all(m, except) {
+    if (m.t === 'chat' || m.t === 'say') this.emit('said', { name: m.t === 'chat' ? this.players.get(m.pid)?.name : '', pid: m.pid, text: m.text });
     for (const p of this.players.values()) if (p.pid !== except) p.peer ? this.host.send(p.peer, m) : this.link.send(m);
   }
   _names() {
@@ -212,7 +213,7 @@ class HostLobby extends EventEmitter {
       p.said.push(now);
       return this._all({ t: 'chat', pid: p.pid, text: c.text });
     }
-    if (c.t === 'drive') { p.drive = c.slot; return; }
+    if (c.t === 'drive') { p.drive = c.slot; return this._all({ t: 'drive', pid: p.pid, slot: c.slot }, p.pid); }
     if (c.t === 'hit') {
       const to = this.players.get(c.pid2);
       if (!to || to === p || !this.world.cars.has(p.pid + ':' + c.slot)) return;
@@ -224,9 +225,10 @@ class HostLobby extends EventEmitter {
     this._all({ ...c, pid: p.pid }, p.pid);
     if (c.t === 'car' || c.t === 'gone') this.emit('change');
   }
+  chat(text) { this._act(this.players.get(0), { t: 'chat', text }); }
   // Things the host picks in the in-game menu.
   _do(m) {
-    const fail = e => this.link.send({ t: 'say', text: e.message });
+    const fail = e => { this.link.send({ t: 'say', text: e.message }); this.emit('said', { name: '', text: e.message }); };
     try {
       if (m.what === 'stop') this.modes.stop();
       else if (m.what === 'kick') this.kick(Number(m.pid));
@@ -260,6 +262,7 @@ class HostLobby extends EventEmitter {
   _welcome(p) {
     this.host.send(p.peer, { ...this._session(), pid: p.pid });
     for (const m of this.world.replay(p.pid)) this.host.send(p.peer, m);
+    for (const q of this.players.values()) if (q !== p && q.drive !== undefined) this.host.send(p.peer, { t: 'drive', pid: q.pid, slot: q.drive });
   }
   _startGame() {
     this.players.get(0).ready = false;
@@ -268,6 +271,7 @@ class HostLobby extends EventEmitter {
     this.link.send({ t: 'menu', host: true, games: LIST, maps: (this.settings.maps || []).map(m => ({ map: m.path, title: m.title })), map: this.settings.map });
     this._names();
     for (const m of this.world.replay(0)) this.link.send(m);
+    for (const p of this.players.values()) if (p.pid && p.drive !== undefined) this.link.send({ t: 'drive', pid: p.pid, slot: p.drive });
   }
   start() { if (this.link.up) this._startGame(); }
 
@@ -293,7 +297,7 @@ class HostLobby extends EventEmitter {
   kick(pid) { const p = this.players.get(pid); if (p && p.peer) this.host.kick(p.peer); }
   info() {
     const s = this.settings;
-    return { name: s.name, map: s.map, mapTitle: s.mapTitle, max: s.maxPlayers, players: this.players.size,
+    return { name: s.name, by: this.players.get(0).name, map: s.map, mapTitle: s.mapTitle, max: s.maxPlayers, players: this.players.size,
       mods: s.mods.map((m, n) => ({ n, name: m.name, file: m.fileName, size: m.size, map: !!s.mapMod && m.file === s.mapMod })) };
   }
   list() { return [...this.players.values()].map(p => ({ pid: p.pid, name: p.name, ready: p.ready, cars: this.world.count(p.pid), ping: p.peer ? p.peer.ping : null, relay: !!p.peer?.relay })); }
@@ -345,7 +349,7 @@ class GuestLobby extends EventEmitter {
   }
   _fromHost(m) {
     if (m.t === 'session') {
-      this.session = m; this.world = new World(); this.ready = false; this.modIds = null;
+      this.session = m; this.world = new World(); this.ready = false; this.modIds = null; this.driving = new Map(); this.playing = '';
       return this.emit('session', m); // the app fetches mods, then calls begin()
     }
     if (m.t === 'full') return this.emit('full');
@@ -357,6 +361,7 @@ class GuestLobby extends EventEmitter {
       if (!c || !Number.isInteger(m.pid) || m.pid === this.session.pid || !this.world.apply(m.pid, c)) return;
       m = { ...c, pid: m.pid };
     } else if (m.t === 'left') this.world.remove(m.pid);
+    else if (m.t === 'drive') { if (!Number.isInteger(m.pid) || !Number.isInteger(m.slot)) return; (this.driving ??= new Map()).set(m.pid, m.slot); }
     else if (m.t === 'lag') { if (!num(m.ms, 5000)) return; }
     else if (m.t === 'say') m = { t: 'say', text: say(m.text, 200) };
     else if (m.t === 'chat') { const c = check(m, 1); if (!c) return; m = { ...c, pid: Number(m.pid) }; }
@@ -365,8 +370,11 @@ class GuestLobby extends EventEmitter {
     else if (m.t === 'grid') { if (!Array.isArray(m.pose) || m.pose.length !== 5 || !m.pose.every(v => num(v, 1e5))) return; }
     else if (m.t === 'mode') { if (JSON.stringify(m).length > 60000) return; }
     else return;
+    if (m.t === 'chat' || m.t === 'say') this.emit('said', { name: m.t === 'chat' ? this.names.find(p => p.pid === m.pid)?.name || 'Friend' : '', pid: m.pid, text: m.text });
+    if (m.t === 'mode') { const on = m.phase ? String(m.title || '').slice(0, 40) : ''; if (on !== this.playing) { this.playing = on; this.emit('change'); } }
     if (this.modIds) this.link.send(m);
   }
+  chat(text) { if (this.session) this.guest.say({ t: 'chat', text, g: this.session.gen }); }
   begin(modIds) { this.modIds = modIds; if (this.link.up) this._startGame(); }
   _startGame() {
     if (!this.modIds || !this.session) return;
@@ -376,6 +384,7 @@ class GuestLobby extends EventEmitter {
     this.link.send({ t: 'menu', host: false });
     this.link.send({ t: 'names', list: this.names });
     for (const m of this.world.replay(s.pid)) this.link.send(m);
+    for (const [pid, slot] of this.driving || []) this.link.send({ t: 'drive', pid, slot });
   }
   close() {
     this.link.off('msg', this.offMsg); this.link.off('up', this.offUp); this.link.off('down', this.offDown);

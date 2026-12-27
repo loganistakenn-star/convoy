@@ -8,5 +8,5 @@ module.exports = async port => {
   return { js, call: (a, b) => js(`window.convoy.call(${JSON.stringify(a)},${JSON.stringify(b) ?? 'undefined'})`),
     // A covered window never answers, so do not wait for it for long.
     shot: async f => { const r = await Promise.race([send('Page.captureScreenshot', { format: 'png' }), new Promise(r => setTimeout(r, 4000))]); r ? require('fs').writeFileSync(f, Buffer.from(r.result.data, 'base64')) : console.log('(no picture: window covered)'); },
-    until: async (s, ms = 40000) => { const t = Date.now(); while (!(await js(s))) { if (Date.now() - t > ms) throw new Error('timeout: ' + s + ' :: ' + await js('document.body.innerText')); await new Promise(r => setTimeout(r, 200)); } } };
+    until: async (s, ms = 40000) => { const t = Date.now(); while (!(await js(s).catch(() => false))) { if (Date.now() - t > ms) throw new Error('timeout: ' + s + ' :: ' + await js('document.body.innerText')); await new Promise(r => setTimeout(r, 200)); } } };
 };

@@ -44,7 +44,7 @@ test('new messages are checked', () => {
 });
 test('in-game scripts are valid and use no unknown names', () => {
   const lp = require('luaparse'), G = path.join(__dirname, '../game/mod/lua');
-  const known = new Set('M require tonumber tostring type pairs ipairs pcall string table math os bit next vec3 quat quatFromDir jsonEncode jsonDecode obj v electrics input controller beamstate hydros mapmgr ai extensions tableSize tableSizeC log be core_vehicles core_vehicle_manager core_modmanager core_environment core_camera freeroam_freeroam gameplay_traffic getObjectByID getPlayerVehicle getMissionFilename worldReadyState ui_message FS scenetree shallowcopy debugDrawer String ColorF ColorI map spawn setExtensionUnloadMode beamng_versionb'.split(' '));
+  const known = new Set('M core_input_bindings core_input_actions require tonumber tostring type pairs ipairs pcall string table math os bit next vec3 quat quatFromDir jsonEncode jsonDecode obj v electrics input controller beamstate hydros mapmgr ai extensions tableSize tableSizeC log be core_vehicles core_vehicle_manager core_modmanager core_environment core_camera freeroam_freeroam gameplay_traffic getObjectByID getPlayerVehicle getMissionFilename worldReadyState ui_message FS scenetree shallowcopy debugDrawer String ColorF ColorI map spawn setExtensionUnloadMode beamng_versionb WorldBillboardRenderer photoModeOpen thrusters setCEFTyping'.split(' '));
   for (const f of ['ge/extensions/convoy.lua', 'vehicle/extensions/convoyCar.lua']) {
     const ast = lp.parse(fs.readFileSync(path.join(G, f), 'utf8'), { luaVersion: 'LuaJIT', scope: true });
     assert.deepEqual(ast.globals.map(g => g.name).filter(n => !known.has(n)), [], f);

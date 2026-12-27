@@ -51,7 +51,8 @@ class Link extends EventEmitter {
           this.game = s;
           this.send({ t: 'hello', token: this.token });
           this.emit('up');
-        } else if (m && typeof m.t === 'string') this.emit('msg', m);
+        } else if (m && (m.t === 'call' || m.t === 'screen')) this.emit('screen', m); // the Convoy screen inside the game
+        else if (m && typeof m.t === 'string') this.emit('msg', m);
       }
     });
     s.on('close', () => { clearTimeout(t); if (this.game === s) { this.game = null; this.cars.clear(); this.emit('down'); } });
@@ -59,6 +60,8 @@ class Link extends EventEmitter {
 
   get up() { return !!this.game; }
   send(m) { if (this.game) this.game.write(JSON.stringify(m) + '\n'); }
+  // Goes straight to the in-game screen. The game's scripts pass it on without unpacking it.
+  show(kind, data) { if (this.game) this.game.write(JSON.stringify({ t: 'ui', kind, data }) + '\n'); }
   move(buf) {
     const port = this.cars.get(buf[1] + ':' + buf[2]);
     if (port) this.udp.send(buf, port, '127.0.0.1', () => {});

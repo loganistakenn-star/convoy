@@ -2,15 +2,17 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' file:">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' local:; style-src 'self' local: 'unsafe-inline'; img-src 'self' local: file:">
 <title>Convoy</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
-<header id="bar"><span class="mark"></span>Convoy</header>
-<main id="app"></main>
+<header id="top"></header>
+<nav id="nav" aria-label="Main"></nav>
+<main id="page" tabindex="-1"></main>
+<footer id="bar" hidden></footer>
 <dialog id="dlg"></dialog>
-<div id="toast" role="status"></div>
+<div id="toast" role="status" aria-live="polite"></div>
 <script src="app.js"></script>
 </body>
 </html>

@@ -5,7 +5,7 @@ require('./two-games')(async ctx => {
   for (;;) {
     await ctx.wait(300); if (!fs.existsSync(f)) continue;
     const code = fs.readFileSync(f, 'utf8'); fs.rmSync(f); if (/^quit/.test(code)) return;
-    let r; try { r = await new (Object.getPrototypeOf(async () => {}).constructor)('c', 'with(c){' + code + '}')(ctx); } catch (e) { r = 'FAILED ' + e.message; }
+    let r; try { r = await new (Object.getPrototypeOf(async () => {}).constructor)('c', 'require', 'with(c){' + code + '}')(ctx, require); } catch (e) { r = 'FAILED ' + e.message; }
     fs.writeFileSync(path.join(ctx.out, 'done.txt'), typeof r === 'string' ? r : JSON.stringify(r, null, 1) ?? '');
   }
 });

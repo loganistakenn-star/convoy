@@ -5,7 +5,7 @@
 local M = {}
 local ffi = require("ffi")
 local socket = require("socket")
-local min, max, abs, sqrt = math.min, math.max, math.abs, math.sqrt
+local min, max, abs = math.min, math.max, math.abs
 
 pcall(ffi.cdef, [[
 #pragma pack(push, 1)
@@ -22,9 +22,10 @@ local KIND_MOVE, KIND_HELLO = 1, 2
 local SEND_PERIOD = 1 / 60
 
 -- How firmly a copy follows. Gentle enough that hitting it still feels like hitting a car.
-local POS_PULL, ROT_PULL = 6, 7        -- error to catch-up speed, per second
-local VEL_BLEND, ROT_BLEND = 14, 14    -- how fast the speed itself is matched, per second
-local MAX_ACC, MAX_ROT_ACC = 70, 60    -- m/s2, rad/s2
+local POS_PULL, ROT_PULL = 8, 9        -- error to catch-up speed, per second
+local VEL_BLEND, ROT_BLEND = 20, 20    -- how fast the speed itself is matched, per second
+local MAX_ACC, MAX_ROT_ACC = 90, 60    -- m/s2, rad/s2
+local FREE, EASE = 0.2, 0.4            -- after an impact: seconds let go, then seconds to take hold again
 local MAX_AHEAD = 0.35                 -- never guess further ahead than this many seconds
 
 local mode, udp, pid, slot, port
@@ -32,13 +33,12 @@ local jitter = 0                        -- how uneven the packets arrive, in sec
 local loose = 1                         -- 1 = follow the owner, 0 = free to be knocked about
 local seq, sendTimer = 0, 0
 local out = ffi.new("convoy_move_t")
-local nodes, refs = {}, nil
+local nodes, refs, core = {}, nil, 0
 
 local function tell(fn, data) obj:queueGameEngineLua(string.format("if convoy then convoy.%s(%d, %q) end", fn, obj:getId(), jsonEncode(data))) end
 local function good(x, limit) return x == x and x > -limit and x < limit end
 
 -- ---------------------------------------------------------------- measuring
-local radius2 = 25
 local vel, spin, dir, up, left = vec3(), vec3(), vec3(), vec3(), vec3()
 local spinRaw, prevSpin = vec3(), vec3()
 
@@ -64,21 +64,21 @@ local function measure(dt)
   end
 end
 
--- Pushes the whole car by the same rigid motion, so the push itself never bends anything.
-local force = vec3()
-local function push(dv, dw, dt)
-  local inv = 1 / dt
-  local wx, wy, wz, dx, dy, dz = dw.x, dw.y, dw.z, dv.x, dv.y, dv.z
-  for i = 1, #nodes do
-    local n = nodes[i]
-    local r = obj:getNodePosition(n.cid)
-    local rx, ry, rz = r.x, r.y, r.z
-    if rx * rx + ry * ry + rz * rz < radius2 then -- parts that fell off are free
-      local k = n.mass * inv
-      force:set((dx + wy * rz - wz * ry) * k, (dy + wz * rx - wx * rz) * k, (dz + wx * ry - wy * rx) * k)
-      obj:applyForceVectorTime(n.cid, force, dt)
-    end
-  end
+-- Pushes the whole car by the same rigid motion, so the push itself never bends anything. The engine
+-- does it in one go on every physics step; parts that fell off are left alone.
+local pushV, pushW, accel, turn, pushing = vec3(), vec3(), vec3(), vec3(), false
+local function push(dv, dw)
+  pushV:setAdd(dv)
+  if dw then pushW:setAdd(dw) end
+  pushing = true
+end
+local function commitPush(dt)
+  if not pushing then return end
+  pushing = false
+  accel:setScaled2(pushV, 1 / dt)
+  turn:setScaled2(pushW, 1 / dt)
+  pushV:set(0, 0, 0) pushW:set(0, 0, 0)
+  thrusters.applyAccel(accel, dt, core, turn)
 end
 
 -- ---------------------------------------------------------------- crashes between players
@@ -86,7 +86,7 @@ end
 -- the other player's car and tells the owner. The owner settles on the middle of the two results,
 -- so both cars end up moving the same way on both screens.
 local touching, felt, waiting = {}, {}, {}
-local lastVel, nowVel, nudge, nudgeLeft, noSpin = vec3(), vec3(), vec3(), 0, vec3()
+local lastVel, nowVel, nudge, nudgeLeft = vec3(), vec3(), vec3(), 0
 local lifeTime, sinceTouch, impact = 0, 10, nil
 
 local function settle(theirs, ours)
@@ -137,7 +137,7 @@ local function crashes(dt)
   end
   if nudgeLeft > 0 then
     local part = min(1, dt / nudgeLeft)
-    push(nudge * part, noSpin, dt)
+    push(nudge * part)
     nudge = nudge * (1 - part)
     nudgeLeft = max(0, nudgeLeft - dt)
   end
@@ -145,7 +145,7 @@ local function crashes(dt)
   -- At the moment of impact a copy is let go so it reacts like a real car. Then it returns, even if
   -- the cars are still pressed together: each side then gives way until both screens agree.
   if sinceTouch > 1 then impact = nil elseif sinceTouch == 0 and not impact then impact = lifeTime end
-  loose = impact and max(0.12, min(1, (lifeTime - impact - 0.25) / 0.6)) or 1
+  loose = impact and max(0.12, min(1, (lifeTime - impact - FREE) / EASE)) or 1
 end
 
 -- ---------------------------------------------------------------- doors, tailgates, cranes
@@ -211,62 +211,95 @@ local function hitching(dt)
 end
 
 -- ---------------------------------------------------------------- damage
-local broken, sentLen = {}, {}
-local dirty, dirtyFor, sinceSent = false, 0, 0
+-- A crash bends thousands of beams at once. Both sides work through them a few at a time, every frame,
+-- so no single frame has to do it all.
+local broken, sentLen, beams = {}, {}, {}
+local passLeft, scanAt = 0, 0
+local newBroken, newLen, sendIn = {}, {}, 0
+local SCAN_TIME = 0.25                 -- seconds to look over the whole car once
 
-local function scanDamage()
-  local newBroken, lens = {}, {}
-  for _, b in pairs(v.data.beams) do
-    local cid = b.cid
+local function flushDamage()
+  if #newBroken == 0 and #newLen == 0 then return end
+  obj:queueGameEngineLua(string.format("if convoy then convoy.onDamage(%d, '[%s]', '[%s]') end", obj:getId(), table.concat(newBroken, ","), table.concat(newLen, ",")))
+  table.clear(newBroken) table.clear(newLen)
+end
+function M.scanPart(count)
+  local floor = math.floor
+  for _ = 1, count do
+    scanAt = scanAt % #beams + 1
+    local cid = beams[scanAt]
     if obj:beamIsBroken(cid) then
-      if not broken[cid] then broken[cid] = true; newBroken[#newBroken + 1] = cid end
-    elseif abs(obj:getBeamDeformation(cid)) > 0 then
-      local l = obj:getBeamRestLength(cid)
-      local s = sentLen[cid]
+      if not broken[cid] then broken[cid] = true newBroken[#newBroken + 1] = cid end
+    elseif obj:getBeamDeformation(cid) ~= 0 then
+      local l, s = obj:getBeamRestLength(cid), sentLen[cid]
       if good(l, 1000) and (not s or abs(l - s) > 0.004) then
         sentLen[cid] = l
-        lens[#lens + 1] = cid
-        lens[#lens + 1] = math.floor(l * 10000 + 0.5) / 10000
+        newLen[#newLen + 1] = cid
+        newLen[#newLen + 1] = floor(l * 10000 + 0.5) / 10000
       end
     end
   end
-  if #newBroken > 0 or #lens > 0 then tell("onDamage", { b = newBroken, l = lens }) end
 end
 
 local lastDamage = 0
 local function watchDamage(dt)
-  sinceSent = sinceSent + dt
   local d = beamstate.damage or 0
-  if d ~= lastDamage then lastDamage = d; dirty = true; dirtyFor = 0 end
-  if not dirty then return end
-  dirtyFor = dirtyFor + dt
-  -- Quickly during a crash, and once more when everything has settled.
-  if sinceSent > 0.5 then
-    sinceSent = 0
-    scanDamage()
-    if dirtyFor > 0.6 then dirty = false end
+  -- Two full looks after the last change: one during the crash and one when it has settled.
+  if d ~= lastDamage then lastDamage = d passLeft = #beams * 2 end
+  if passLeft > 0 and #beams > 0 then
+    local n = min(passLeft, max(40, math.ceil(#beams * min(dt, 0.05) / SCAN_TIME)))
+    passLeft = passLeft - n
+    M.scanPart(n)
   end
+  sendIn = sendIn - dt
+  if sendIn <= 0 then sendIn = 0.08 flushDamage() end
 end
 
-local heal = 0
-local function breakLocal(cid)
-  if not broken[cid] then broken[cid] = true; if not obj:beamIsBroken(cid) then obj:breakBeam(cid) end end
+-- The copy's side: what still has to break or bend.
+local toBreak, breakAt, goal, bend, bendAt = {}, 1, {}, {}, 0
+local extra, extras = {}, 0            -- broken here, but not (yet) on the owner's car
+local function breakNow(cid)
+  if extra[cid] then extra[cid] = nil extras = extras - 1 end
+  if not broken[cid] then broken[cid] = true if not obj:beamIsBroken(cid) then obj:breakBeam(cid) end end
 end
-function M.damage(json)
+function M.damage(b, l)
   if mode ~= "theirs" then return end
-  local d = jsonDecode(json)
-  if type(d) ~= "table" then return end
-  local count = tableSizeC(v.data.beams)
-  for _, cid in ipairs(d.b or {}) do
-    if type(cid) == "number" and cid >= 0 and cid < count then breakLocal(cid) end
+  local count = #beams
+  for _, cid in ipairs(b) do
+    if type(cid) == "number" and cid >= 0 and cid < count and cid % 1 == 0 then toBreak[#toBreak + 1] = cid end
   end
-  local l = d.l or {}
   for i = 1, #l - 1, 2 do
     local cid, len = l[i], l[i + 1]
-    if type(cid) == "number" and cid >= 0 and cid < count and type(len) == "number" and good(len, 1000) and len > 0 and not broken[cid] then
-      obj:setBeamLength(cid, len)
+    if type(cid) == "number" and cid >= 0 and cid < count and cid % 1 == 0 and type(len) == "number" and good(len, 1000) and len > 0 then
+      if not goal[cid] then bend[#bend + 1] = cid end
+      goal[cid] = len
     end
   end
+end
+local function applyDamage(dt)
+  if breakAt <= #toBreak then
+    local last = min(#toBreak, breakAt + 11)
+    for i = breakAt, last do breakNow(toBreak[i]) end
+    breakAt = last + 1
+    if breakAt > #toBreak then table.clear(toBreak) breakAt = 1 end
+  end
+  -- Metal bends into its new shape over a few frames instead of jumping there.
+  local n, k = #bend, min(1, dt * 14)
+  for _ = 1, min(n, 260) do
+    if n == 0 then break end
+    bendAt = bendAt % n + 1
+    local cid = bend[bendAt]
+    local to, now = goal[cid], obj:getBeamRestLength(cid)
+    local left = to - now
+    local done = broken[cid] or abs(left) < 0.003 or not good(now, 1000)
+    if not broken[cid] then obj:setBeamLength(cid, done and to or now + left * k) end
+    if done then goal[cid] = nil bend[bendAt] = bend[n] bend[n] = nil n = n - 1 bendAt = bendAt - 1 end
+  end
+end
+local function forgetDamage()
+  broken, sentLen, goal, bend, toBreak, breakAt, bendAt, extra, extras = {}, {}, {}, {}, {}, 1, 0, {}, 0
+  passLeft, scanAt, lastDamage = 0, 0, 0
+  table.clear(newBroken) table.clear(newLen)
 end
 
 -- ---------------------------------------------------------------- following
@@ -380,23 +413,23 @@ local function follow(dt)
 
   -- A parked car that is already in place is left alone so it can rest.
   if not (dist < 0.03 and er:length() < 0.01 and tv:length() < 0.05 and vel:length() < 0.05) then
-    push(dv, dw, dt)
+    push(dv, dw)
   end
   controls(m, tv:length())
 end
 
--- Parts that broke only on this side: when there are many, ask for a repaired copy.
-local wrong = 0
+-- Parts that broke only on this side. When there are many, and the crash is long over, ask for a repaired copy.
+local heal = 0
 local function checkBroken(dt)
-  heal = heal + dt
-  if wrong > 12 and heal > 8 then
-    heal, wrong = 0, 0
+  heal = extras > 40 and sinceTouch > 6 and #toBreak == 0 and #bend == 0 and heal + dt or 0
+  if heal > 4 then
+    heal = 0
     tell("onHeal", {})
   end
 end
 function M.onBeamBroke(id)
-  if mode == "mine" then dirty = true; dirtyFor = 0
-  elseif mode == "theirs" and not broken[id] then wrong = wrong + 1 end
+  if mode == "mine" then passLeft = #beams * 2
+  elseif mode == "theirs" and not broken[id] and not extra[id] then extra[id] = true extras = extras + 1 end
 end
 
 -- ---------------------------------------------------------------- main loop
@@ -430,6 +463,7 @@ function M.updateGFX(dt)
   crashes(dt)
   hitching(dt)
   if mode == "mine" then
+    commitPush(dt)
     sendTimer = sendTimer + dt
     if sendTimer >= SEND_PERIOD * 0.9 then sendTimer = 0; send() end
     watchDamage(dt)
@@ -448,6 +482,8 @@ function M.updateGFX(dt)
     input.event("throttle", 0, "FILTER_AI", nil, nil, nil, "ai")
     input.event("parkingbrake", 1, "FILTER_AI", nil, nil, nil, "ai")
   end
+  commitPush(dt)
+  applyDamage(dt)
   showParts(dt)
   checkBroken(dt)
 end
@@ -463,17 +499,13 @@ function M.start(newMode, appPort, newPid, newSlot)
   seq = 0; sendTimer = SEND_PERIOD; got = nil; lastSeq = -1; offset = nil; helloTimer = 0
   nodes, refs = {}, nil
   local r = v.data.refNodes and v.data.refNodes[0]
-  if r then refs = { ref = r.ref, r.back, r.left, r.up } end
-  local far = 0
-  for _, n in pairs(v.data.nodes) do
-    nodes[#nodes + 1] = { cid = n.cid, mass = obj:getNodeMass(n.cid) }
-    local q = obj:getNodePosition(n.cid)
-    far = max(far, q.x * q.x + q.y * q.y + q.z * q.z)
-  end
-  radius2 = (sqrt(far) + 0.7) ^ 2
-  broken, sentLen, wrong = {}, {}, 0
+  if r then refs = { ref = r.ref, r.back, r.left, r.up } core = r.ref end
+  beams = {}
+  for _, b in pairs(v.data.beams) do beams[#beams + 1] = b.cid end
+  for _, n in pairs(v.data.nodes) do nodes[#nodes + 1] = n.cid end
+  forgetDamage()
   touching, felt, waiting, partState = {}, {}, {}, {}
-  if mode == "mine" then dirty = true; dirtyFor = 0
+  if mode == "mine" then passLeft = #beams
   else
     if ai then ai.setMode("disabled") end
     local c = controller.mainController
@@ -483,8 +515,8 @@ end
 function M.stop() mode = nil; close() end
 function M.lag(ms) oneWay = max(0, min(0.25, (tonumber(ms) or 0) / 1000)) end
 function M.onReset()
-  broken, sentLen, wrong, heal = {}, {}, 0, 0
-  dirty = false; lastDamage = 0
+  forgetDamage()
+  heal = 0
   touching, felt, waiting, partState, nudgeLeft = {}, {}, {}, {}, 0
   seenIgnition, seenLights, seenHorn = nil, nil, nil
 end
@@ -493,7 +525,7 @@ function M.report()
   -- The car's shape: how far each node is from the reference node. Used to compare a copy with the real one.
   local shape = {}
   for i = 1, #nodes, 5 do
-    local cid = nodes[i].cid
+    local cid = nodes[i]
     shape[#shape + 1] = { cid, math.floor(vec3(obj:getNodePosition(cid)):length() * 1000 + 0.5) }
   end
   tell("onReport", { fps = stats.n > 0 and stats.time and stats.time > 0 and stats.n / stats.time or 0, frames = stats.n, err = stats.err / n, rot = stats.rot / n, max = stats.max, jumps = stats.jumps, speed = vel:length(),

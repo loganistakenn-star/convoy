@@ -15,7 +15,9 @@ local soon = {}            -- vehicle id -> time to announce it
 local others = {}          -- "pid:slot" -> { pid, slot, spec, vid, damage }
 local owner = {}           -- vehicle id -> key in others
 local names, lag = {}, {}
+local driving = {}         -- pid -> the slot that player is sitting in
 local mode = nil           -- the running game mode, as the host last described it
+local hold = { size = 1, far = 400, on = true }   -- how the player wants name tags, from the app
 local hitches = {}         -- hitched pairs, so copies can be hooked up when they appear
 local envSent, envAt = nil, 0
 local waited = {}
@@ -25,10 +27,11 @@ local makingCopy = false
 -- ---------------------------------------------------------------- the line to the app
 local function send(t) if lobby then t.g = lobby.gen end if conn and trusted then outbuf[#outbuf + 1] = jsonEncode(t) .. "\n" end end
 
-local clearOthers
+local clearOthers, overlay
 local function drop()
   if conn then conn:close() end
   if connecting then connecting:close() end
+  if trusted then overlay("link", { up = false }) end
   conn, connecting, inbuf, outbuf, trusted = nil, nil, "", {}, false
   retryAt = clock + 2
   if lobby then M.leave() end
@@ -65,10 +68,14 @@ local function pump()
     local line, err, part = conn:receive("*l")
     if line then
       line, inbuf = inbuf .. line, ""
-      local ok, m = pcall(jsonDecode, line)
+      -- Things for the Convoy screen go straight through. They are JSON the app wrote itself.
+      local forScreen = trusted and line:sub(1, 9) == '{"t":"ui"'
+      if forScreen then be:queueJS('window.convoyUi&&window.convoyUi("app",' .. line .. ')') end
+      local ok, m = true, nil
+      if not forScreen then ok, m = pcall(jsonDecode, line) end
       if ok and type(m) == "table" then
         if not trusted then
-          if m.t == "hello" and m.token == TOKEN then trusted = true else return drop() end
+          if m.t == "hello" and m.token == TOKEN then trusted = true overlay("link", { up = true }) else return drop() end
         elseif handle[m.t] then
           local fine, why = pcall(handle[m.t], m)
           if not fine then log("E", "convoy", tostring(m.t) .. ": " .. tostring(why)) end
@@ -142,6 +149,7 @@ local function announce(vid)
     config = { partsTree = cfg.partsTree, parts = cfg.parts, vars = cfg.vars, paints = paint, mainPartName = cfg.mainPartName, format = cfg.format, model = cfg.model, itemId = nil },
   } })
   veh:queueLuaCommand(string.format("extensions.load('convoyCar') convoyCar.start('mine', %d, %d, %d)", lobby.udp, lobby.pid, slot))
+  if be:getPlayerVehicleID(0) == vid then send({ t = "drive", slot = slot }) end
 end
 
 -- ---------------------------------------------------------------- friends' cars
@@ -178,12 +186,19 @@ clearOthers = function() for k in pairs(shallowcopy(others)) do removeCopy(k, tr
 
 local function vec(t, i) return vec3(tonumber(t[i]) or 0, tonumber(t[i + 1]) or 0, tonumber(t[i + 2]) or 0) end
 
+-- Damage goes to a copy as plain Lua tables of numbers, a small part at a time.
+local function listOf(t)
+  local out = {}
+  for _, x in ipairs(t) do if type(x) == "number" then out[#out + 1] = string.format("%.5g", x) end end
+  return "{" .. table.concat(out, ",") .. "}"
+end
+local function passDamage(veh, b, l) veh:queueLuaCommand(string.format("if convoyCar then convoyCar.damage(%s,%s) end", listOf(b), listOf(l))) end
 local function sendDamage(veh, o)
   if not o.damage then return end
   local b, l = {}, {}
   for cid in pairs(o.damage.b) do b[#b + 1] = cid end
   for cid, len in pairs(o.damage.l) do l[#l + 1] = cid l[#l + 1] = len end
-  if #b + #l > 0 then veh:queueLuaCommand(string.format("convoyCar.damage(%q)", jsonEncode({ b = b, l = l }))) end
+  if #b + #l > 0 then passDamage(veh, b, l) end
 end
 
 local function spawnCopy(k)
@@ -239,10 +254,9 @@ local function repair(o, p)
 end
 
 -- ---------------------------------------------------------------- calls from inside the cars
-function M.onDamage(vid, json)
+function M.onDamage(vid, b, l)
   local m = mine[vid]
-  local d = m and jsonDecode(json)
-  if d then send({ t = "damage", slot = m.slot, b = d.b, l = d.l }) end
+  if m and lobby and trusted then outbuf[#outbuf + 1] = string.format('{"t":"damage","g":%d,"slot":%d,"b":%s,"l":%s}\n', lobby.gen, m.slot, b, l) end
 end
 function M.onHeal(vid)
   local o = owner[vid] and others[owner[vid]]
@@ -295,7 +309,7 @@ local function shareAll()
     if veh and not owner[veh:getID()] then soon[veh:getID()] = clock + 0.5 end
   end
 end
-local overlay
+local dropTags
 -- A map puts every player on the same spot. Each friend gets a place of their own, in rows of
 -- three behind the host, before anyone's car appears.
 local arriving, fresh = nil, false
@@ -325,14 +339,16 @@ local function enter()
   end
   send({ t = "ready", map = lobby.map })
   shareAll()
-  for k in pairs(others) do spawnCopy(k) end
+  -- Making a car stops the game for a moment, so they arrive one by one.
+  local at = clock
+  for _, o in pairs(others) do at = at + 0.35 o.again = at end
 end
 
 function handle.session(m)
   clearOthers()
   mine, soon, names, lag, ready = {}, {}, {}, {}, false
   lobby = { pid = m.pid, map = m.map, maxCars = m.maxCars, udp = m.udp, gen = m.gen, traffic = m.traffic or 0 }
-  mode, hitches, envSent = nil, {}, nil
+  mode, hitches, envSent, driving = nil, {}, nil, {}
   for _, mod in ipairs(m.mods or {}) do
     if type(mod) == "string" then
       if not core_modmanager.getMods()[mod] then pcall(core_modmanager.workOffChangedMod, "/mods/" .. mod .. ".zip", "added") end
@@ -348,6 +364,10 @@ function handle.session(m)
   else arriving, fresh = nil, true freeroam_freeroam.startFreeroam(m.map) end
 end
 function handle.finish() M.leave() end
+function handle.prefs(m)
+  local t = m.tags or {}
+  hold.on, hold.size, hold.far = t.on ~= false, tonumber(t.size) or 1, tonumber(t.far) or 400
+end
 function handle.names(m)
   names = {}
   overlay('names', { me = lobby and lobby.pid, list = m.list })
@@ -374,7 +394,7 @@ function handle.damage(m)
   for _, cid in ipairs(m.b or {}) do o.damage.b[cid] = true end
   for i = 1, #(m.l or {}) - 1, 2 do o.damage.l[m.l[i]] = m.l[i + 1] end
   local veh = o.vid and getObjectByID(o.vid)
-  if veh then veh:queueLuaCommand(string.format("convoyCar.damage(%q)", jsonEncode({ b = m.b or {}, l = m.l or {} }))) end
+  if veh then passDamage(veh, m.b or {}, m.l or {}) end
 end
 function handle.paint(m)
   local o = others[key(m.pid, m.slot)]
@@ -389,8 +409,9 @@ function handle.lag(m)
     if veh then veh:queueLuaCommand(string.format("if convoyCar then convoyCar.lag(%f) end", m.ms)) end
   end
 end
+function handle.drive(m) driving[m.pid] = m.slot end
 function handle.say(m) overlay('chat', { text = tostring(m.text) }) end
-function handle.chat(m) overlay('chat', { name = names[m.pid] or 'Friend', text = tostring(m.text), mine = lobby and m.pid == lobby.pid }) end
+function handle.chat(m) overlay('chat', { name = names[m.pid] or 'Friend', pid = m.pid, text = tostring(m.text), mine = lobby and m.pid == lobby.pid }) end
 function handle.menu(m) overlay('menu', m) end
 function handle.parts(m)
   local o = others[key(m.pid, m.slot)]
@@ -534,18 +555,46 @@ local shown, overlayAt = {}, 0
 -- Everything is percent-encoded, so text from other players can never act as code.
 local function encode(t) return (jsonEncode(t):gsub("[^%w%-_%.]", function(c) return string.format("%%%02X", c:byte()) end)) end
 overlay = function(kind, data)
-  if kind ~= 'chat' and kind ~= 'open' then shown[kind] = data end
+  if kind ~= 'chat' and kind ~= 'open' and kind ~= 'link' then shown[kind] = data end
   be:queueJS(string.format("window.convoyUi&&window.convoyUi('%s',JSON.parse(decodeURIComponent('%s')))", kind, encode(data)))
 end
 local function keepOverlay()
   be:queueJS("if(!window.convoyUi&&!document.getElementById('convoyScript')){var s=document.createElement('script');s.id='convoyScript';s.src='/ui/convoy/overlay.js';document.head.appendChild(s)}")
 end
-function M.menu() if lobby then overlay('open', { what = 'menu' }) end end
+function M.menu() overlay('open', { what = 'menu' }) end
 function M.chat() if lobby then overlay('open', { what = 'chat' }) end end
 -- What the player did in the menu.
+-- The Convoy screen can be used with a controller, also where the game itself has no menu open.
+local PAD = { "menu_item_up", "menu_item_down", "menu_item_left", "menu_item_right", "menu_item_select", "menu_item_back", "menu_item_focus_ud", "menu_item_focus_lr" }
+local padWas
+local function padMenu(on)
+  local b, prefix = core_input_bindings, core_input_actions and core_input_actions.menuIndependentPrefix
+  if not b or not b.setMenuActionsEnabled or not prefix or on == (padWas ~= nil) then return end
+  local want = padWas
+  if on then
+    want, padWas = {}, {}
+    for _, name in ipairs(PAD) do
+      local map = scenetree[prefix .. name .. "ActionMap"]
+      if map and not map.enabled then want[name], padWas[name] = true, false end
+    end
+  else padWas = nil end
+  if next(want) then b.setMenuActionsEnabled(want) end
+end
 function M.ui(text)
-  local m = jsonDecode((tostring(text):gsub("%%(%x%x)", function(h) return string.char(tonumber(h, 16)) end)))
-  if type(m) ~= "table" or not lobby then return end
+  text = tostring(text):gsub("%%(%x%x)", function(h) return string.char(tonumber(h, 16)) end)
+  local m = jsonDecode(text)
+  if type(m) ~= "table" then return end
+  if m.t == "hello" then
+    overlay("link", { up = trusted })
+    if trusted then outbuf[#outbuf + 1] = '{"t":"screen","open":false}\n' end
+  end
+  if m.t == "screen" then local ok, why = pcall(padMenu, m.open) if not ok then log("E", "convoy", tostring(why)) end end
+  if m.t == "call" or m.t == "screen" then
+    -- Passed on as it came: Lua cannot tell an empty list from an empty object.
+    if conn and trusted then outbuf[#outbuf + 1] = text:gsub("[\r\n]", " ") .. "\n" end
+    return
+  end
+  if not lobby then return end
   if m.t == "hello" then for k, d in pairs(shown) do overlay(k, d) end return end
   if m.t == "goto" then
     if mode and mode.phase then return ui_message("You cannot do that during a game.", 4, "convoy") end
@@ -572,6 +621,7 @@ function M.leave()
   overlay('off', {})
   shown = {}
   clearOthers()
+  if dropTags then dropTags() end
   for vid in pairs(mine) do
     local veh = getObjectByID(vid)
     if veh then veh:queueLuaCommand("if convoyCar then convoyCar.stop() end") end
@@ -624,6 +674,7 @@ function M.onWorldReadyState(state)
 end
 function M.onClientEndMission()
   mine, soon, owner, arriving = {}, {}, {}, nil
+  if dropTags then dropTags() end
   for _, o in pairs(others) do o.vid = nil end
   if ready then
     ready = false
@@ -631,16 +682,112 @@ function M.onClientEndMission()
   end
 end
 
-local white, plate = ColorF(1, 1, 1, 1), ColorI(21, 24, 26, 190)
+-- ---------------------------------------------------------------- name tags
+-- Drawn once as a sharp picture by the engine, then only moved, so they cost almost nothing.
+-- Every player keeps one colour, the same in the game, in the menu and in the app.
+local COLORS = { [0] = "#f7c843", "#5ab4ff", "#ff7d6b", "#69d58c", "#c79bff", "#ff9f45", "#55d6d0", "#ff8fc7" }
+local tags, tagsAt, drawer = {}, 0, nil
+local spot, camPos = vec3(), vec3()
+local function tagDrawer()
+  local live = scenetree and scenetree.convoyNameTags
+  if live then drawer = live return live end
+  drawer, tags = nil, {}
+  if not (WorldBillboardRenderer and scenetree and scenetree.MissionGroup) then return end
+  live = WorldBillboardRenderer()
+  if not live then return end
+  live:registerObject("convoyNameTags")
+  scenetree.MissionGroup:addObject(live)
+  drawer = live
+  return live
+end
+local function clearTags()
+  local r = scenetree and scenetree.convoyNameTags
+  if r then for _, t in pairs(tags) do pcall(function() r:destroy(t.id) end) end end
+  tags = {}
+end
+dropTags = clearTags
+local function utf8Length(s) local _, n = s:gsub("[^\128-\191]", "") return n end
+local FONT = "ui/common/Overpass/static/Overpass-Bold.ttf"
+-- One line: a colour mark, the name, and what matters right now (it, police).
+local function tagDesign(name, color, note, fill)
+  local wide = math.min(620, utf8Length(name) * 33 + 24)
+  local noteWide = note ~= "" and utf8Length(note) * 21 + 30 or 0
+  local width = 26 + 12 + 18 + wide + noteWide + 20
+  local row = {
+    { type = "box", radius = 6, color = fill and "#ffffff" or color, style = { width = 12, height = 52 } },
+    { type = "text", text = name, font = FONT, fontSize = 52, color = "#ffffff", fit = "shrink", textAlign = "left", style = { width = wide, height = 62 } },
+  }
+  if note ~= "" then row[#row + 1] = { type = "text", text = note, font = FONT, fontSize = 34, color = fill and "#ffffff" or "#c9d0d3", fit = "shrink", textAlign = "right", style = { width = noteWide, height = 44 } } end
+  return { name = "Convoy tag", type = "mptag", size = { width + 24, 112 }, root = { children = {
+    { type = "box", radius = 20, color = fill or "#14181bd9", shadow = { color = "#00000099", blur = 12, dy = 4 }, style = { position = "absolute", left = 12, top = 8, right = 12, bottom = 12 } },
+    { type = "group", style = { flexDirection = "row", alignItems = "center", width = "100%", height = "100%", paddingLeft = 32, paddingRight = 28, paddingBottom = 4, gap = 14 }, children = row },
+  } } }
+end
+local function tagFor(key, look, name, color, note, fill)
+  local t = tags[key]
+  if t and t.look == look then return t end
+  local id = drawer:create(jsonEncode(tagDesign(name, color, note, fill)), false)
+  if not id or id == 0 then return t end
+  drawer:render(id, "{}")
+  if t then drawer:destroy(t.id) end
+  t = { id = id, look = look, show = t and t.show or 0 }
+  tags[key] = t
+  return t
+end
+local function topOf(veh, vid)
+  if be:getObjectOOBBIsInitialized(vid) then
+    local x, y, z = be:getObjectOOBBCenterXYZ(vid)
+    local hx, hy, hz = be:getObjectOOBBHalfExtentsXYZ(vid)
+    local _, _, a = be:getObjectOOBBAxisNormalizedXYZ(vid, 0)
+    local _, _, b = be:getObjectOOBBAxisNormalizedXYZ(vid, 1)
+    local _, _, c = be:getObjectOOBBAxisNormalizedXYZ(vid, 2)
+    return x, y, z + math.min(math.abs(a) * hx + math.abs(b) * hy + math.abs(c) * hz, hz + 0.6)
+  end
+  local p = veh:getPosition()
+  return p.x, p.y, p.z + 1.5
+end
+local function drawTags(dt)
+  local r = tagDrawer()
+  if not r then return end
+  local hidden = not hold.on or photoModeOpen or (mode and mode.hideNames)
+  camPos:set(core_camera.getPositionXYZ())
+  local seen = {}
+  for vid, k in pairs(owner) do
+    local o, veh = others[k], getObjectByID(vid)
+    if o and veh and o.slot < EXTRA or o and o.slot == WALK and veh then
+      local x, y, z = topOf(veh, vid)
+      spot:set(x, y, z)
+      local d = camPos:distance(spot)
+      local role = mode and mode.roles and mode.roles[tostring(o.pid)]
+      -- Drawing the picture is slow, so it only holds things that rarely change.
+      local note = role == "it" and "IT" or role == "cop" and "POLICE" or ""
+      local fill = role == "it" and "#c53428f0" or role == "cop" and "#2259cff0" or nil
+      local name = names[o.pid] or "Friend"
+      local t = tagFor(k, name .. "|" .. note .. "|" .. tostring(fill), name, COLORS[o.pid % 8], note, fill)
+      if t then
+        seen[k] = true
+        -- A parked spare car only shows its owner up close.
+        local want = not hidden and not o.asleep and d < (driving[o.pid] and driving[o.pid] ~= o.slot and 20 or hold.far) and 1 or 0
+        t.show = t.show + (want - t.show) * math.min(1, dt * 10)
+        -- The same size on the screen from 12 metres on, a little smaller in the far distance.
+        local tall = math.max(0.42, d * 0.047 * (1 - 0.35 * math.min(1, d / 400))) * hold.size * t.show
+        spot.z = z + 0.22 + tall * 0.5
+        r:update(t.id, spot, tall, t.show > 0.03)
+      end
+    end
+  end
+  for k, t in pairs(tags) do if not seen[k] then r:destroy(t.id) tags[k] = nil end end
+end
+
 local yellow, faint = ColorF(1, 0.8, 0.25, 0.55), ColorF(1, 0.8, 0.25, 0.18)
-local red, blue = ColorI(190, 40, 30, 210), ColorI(30, 80, 190, 210)
 function M.onUpdate(dt)
   clock = clock + (dt or 0)
   pump()
-  if clock > overlayAt then overlayAt = clock + 3 if lobby then keepOverlay() end end
+  if clock > overlayAt then overlayAt = clock + 2 keepOverlay() end
   if lobby and arriving and (park() or clock > arriving + 4) then enter() end
   if not lobby or not ready then return end
   for vid, at in pairs(shallowcopy(soon)) do if clock >= at then soon[vid] = nil announce(vid) end end
+  for k, o in pairs(others) do if o.again and clock > o.again then o.again = nil spawnCopy(k) break end end
   if clock > slowAt then
     slowAt = clock + 1.5
     shareEnv()
@@ -649,28 +796,17 @@ function M.onUpdate(dt)
       local s = jsonEncode(p or {})
       if s ~= m.paint then m.paint = s send({ t = "paint", slot = m.slot, paints = p }) end
     end
-    for k, o in pairs(others) do if o.again and clock > o.again then o.again = nil spawnCopy(k) end end
   end
-  local cam = core_camera.getPosition()
   local mark = mode and mode.points and mode.points[(mode.next and mode.next[tostring(lobby.pid)] or 0) + 1]
   if mark then
     local p = vec3(mark[1], mark[2], mark[3])
     debugDrawer:drawCylinder(p, p + vec3(0, 0, 60), 0.8, yellow)
     debugDrawer:drawCylinder(p, p + vec3(0, 0, 0.4), 9, faint)
   end
-  if mode and mode.hideNames then return end
-  for vid, k in pairs(owner) do
-    local veh = getObjectByID(vid)
-    local o = others[k]
-    if veh and o and not o.asleep and o.slot < TRAFFIC then
-      local p = veh:getPosition()
-      if cam:squaredDistance(p) < 300 * 300 then
-        debugDrawer:drawTextAdvanced(vec3(p.x, p.y, p.z + 1.9), String(names[o.pid] or "Friend"), white, true, false, (function(r) return r == 'it' and red or r == 'cop' and blue or plate end)(mode and mode.roles and mode.roles[tostring(o.pid)]))
-      end
-    end
-  end
+  drawTags(dt or 0)
 end
 function M.onInit() setExtensionUnloadMode(M, "manual") end
 function M.onExtensionUnloaded() drop() end
 function M.onExit() drop() end
+function M.onUiReady() overlayAt = 0 end
 return M
