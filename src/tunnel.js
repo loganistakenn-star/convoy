@@ -298,7 +298,7 @@ class Guest extends EventEmitter {
   async _direct() {
     const pc = this.pc = new ndc.PeerConnection('guest', { iceServers: STUN });
     const up = new Promise((resolve, reject) => {
-      const t = setTimeout(() => reject(new Error('blocked')), 15000);
+      const t = setTimeout(() => reject(new Error('blocked')), 8000);
       pc.onStateChange(s => {
         if (s === 'connected') { clearTimeout(t); resolve(); }
         if (s === 'failed' || s === 'closed') { clearTimeout(t); reject(new Error('blocked')); }

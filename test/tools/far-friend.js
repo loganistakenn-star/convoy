@@ -2,7 +2,10 @@
 // The host must run test/tools/far-host.js, which sends movement back.
 const { Guest } = require('../../src/tunnel');
 (async () => {
+  const { facts } = await require('../../src/check').check(false); console.log('this network:', facts.strict ? 'strict (a new port for every address, so direct can fail)' : 'normal', JSON.stringify(facts));
   const g = new Guest(); g.on('relay', () => console.log('direct did not work, using the backup route'));
+  const kinds = s => [...s.matchAll(/typ (\w+)/g)].map(x => x[1]).join(' '), ask = g._ask.bind(g);
+  g._ask = async (m, ...r) => { if (m.sdp) console.log('friend offers', kinds(m.sdp)); const a = await ask(m, ...r); if (a?.sdp) console.log('host offers', kinds(a.sdp), a.extra ? 'router port' : ''); return a; };
   await g.open(process.env.CODE); const t = Date.now(); await g.lookup(); await g.connect();
   console.log(`connected ${g.relay ? 'through the backup route' : 'directly'} after ${Date.now() - t} ms`);
   const lat = []; g.onMove = b => lat.push(performance.now() - b.readDoubleLE(8));
