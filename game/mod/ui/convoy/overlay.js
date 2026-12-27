@@ -1,4 +1,4 @@
-// Convoy inside the game: its screen (F9, or the strip on the main menu), chat, and what a game mode shows.
+// Convoy inside the game: its panel (F9, or the strip on the main menu), chat, and the bar while watching a friend.
 // The screen itself is the app's own window, carried by the mod, so both always look and work the same.
 // Names and messages come from other players, so they are only ever set as text.
 (() => {
@@ -14,26 +14,24 @@
   #convoy .line.old{opacity:0}
   #convoy .typing .line.old{opacity:1}
   #convoy input{pointer-events:auto;width:100%;padding:9px 12px;border:2px solid #f7c843;border-radius:6px;background:#15181a;color:inherit;font:inherit;outline:0}
-  #convoy .big{position:absolute;top:24%;width:100%;text-align:center;font-size:76px;font-weight:700;text-shadow:0 2px 12px rgba(0,0,0,.7)}
-  #convoy .big.long{font-size:44px}
-  #convoy .task{position:absolute;top:26px;left:50%;transform:translateX(-50%);padding:9px 18px;display:flex;gap:16px;white-space:nowrap;font-size:18px}
-  #convoy .task b{color:#f7c843;font-variant-numeric:tabular-nums}
-  #convoy .score{position:absolute;right:24px;top:110px;width:250px;padding:12px 14px}
-  #convoy .score h3{margin:0 0 6px;font-size:16px;font-weight:600}
-  #convoy .score div{display:flex;justify-content:space-between;gap:12px;padding:2px 0}
-  #convoy .score span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  #convoy .score span:last-child{color:#c3c8c6;font-variant-numeric:tabular-nums;white-space:nowrap}
-  #convoy .score .me span{color:#f7c843}
-  #convoy .screen{pointer-events:auto;position:absolute;inset:0;width:100%;height:100%;border:0;background:#121517}
+  #convoy .watch{pointer-events:auto;position:absolute;left:50%;bottom:36px;transform:translateX(-50%);display:flex;align-items:center;gap:6px;padding:8px;font-size:18px;white-space:nowrap}
+  #convoy .watch b{min-width:170px;max-width:300px;padding:0 14px;overflow:hidden;text-overflow:ellipsis;text-align:center;font-size:24px;font-weight:600}
+  #convoy .watch .speed{min-width:106px;padding-right:14px;text-align:center;font-variant-numeric:tabular-nums}
+  #convoy .watch button{min-width:46px;height:46px;padding:0 16px;border:0;border-radius:5px;background:#2a3035;color:inherit;font:600 17px Bahnschrift,"Segoe UI",sans-serif;cursor:pointer}
+  #convoy .watch button:hover{background:#3a4248}
+  #convoy .watch button.main{background:#f7c843;color:#15181a}
+  #convoy .watch svg{display:block;width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:3;stroke-linecap:round;stroke-linejoin:round}
+  #convoy .screen{pointer-events:auto;position:absolute;left:0;top:0;width:min(560px,100%);height:100%;border:0;background:#121517;box-shadow:0 0 40px rgba(0,0,0,.5)}
+  #convoy .shade{pointer-events:auto;position:absolute;inset:0}
   #convoy .strip{pointer-events:auto;position:absolute;display:flex;align-items:center;gap:16px;height:62px;padding:0 20px 0 0;border:0;border-radius:4px;overflow:hidden;background:rgba(18,21,23,.88);color:inherit;font:inherit;text-align:left;cursor:pointer;transition:background .15s}
   #convoy .strip:hover,#convoy .strip:focus-visible{background:#2a3035;outline:0}
   #convoy .strip i{align-self:stretch;width:12px;background:repeating-linear-gradient(#f7c843 0 14px,#121517 14px 24px)}
   #convoy .strip b{font-size:25px;font-weight:700}
   #convoy .strip span{flex:1;color:#c3c8c6}
   #convoy .strip kbd{padding:2px 9px;border-radius:4px;background:#f1f2ee;color:#15181a;font:600 15px Bahnschrift,"Segoe UI",sans-serif}
-  #convoy .off{pointer-events:auto;position:absolute;inset:0;display:grid;place-content:center;justify-items:start;gap:10px;background:rgba(18,21,23,.96);font-size:20px}
+  #convoy .off{pointer-events:auto;position:absolute;left:0;top:0;bottom:0;width:min(560px,100%);padding:0 44px;display:grid;place-content:center;justify-items:start;gap:10px;background:#121517;font-size:20px}
   #convoy .off h2{margin:0;font-size:40px}
-  #convoy .off p{margin:0;max-width:30em;color:#c3c8c6}
+  #convoy .off p{margin:0;color:#c3c8c6}
   #convoy .off button{margin-top:14px;padding:12px 24px;border:0;border-radius:4px;background:#f7c843;color:#15181a;font:600 18px Bahnschrift,"Segoe UI",sans-serif;cursor:pointer}`;
   const el = (tag, cls, ...kids) => { const n = document.createElement(tag); if (cls) n.className = cls; n.append(...kids.filter(k => k || k === 0)); return n; };
   const btn = (t, fn, cls) => { const b = el('button', cls, t); b.type = 'button'; b.onclick = fn; return b; };
@@ -43,13 +41,13 @@
 
   const root = el('div'); root.id = 'convoy';
   const style = el('style'); style.textContent = css;
-  const lines = el('div', 'chat'), stage = el('div');
-  root.append(style, lines, stage);
+  const lines = el('div', 'chat'), bar = el('div');
+  root.append(style, lines, bar);
   document.body.append(root);
   // The same size on every screen.
   const fit = () => { const z = Math.max(.8, innerHeight / 1080); root.style.zoom = z; root.style.width = innerWidth / z + 'px'; root.style.height = innerHeight / z + 'px'; root.style.inset = '0 auto auto 0'; };
   fit(); addEventListener('resize', fit);
-  let names = { list: [] }, mode = {}, open = false, input = null, linked = false, heard = false, info = {}, screen = null, last = null;
+  let watch = { on: false }, shade = null, open = false, input = null, linked = false, heard = false, info = {}, screen = null, last = null;
 
   const COLORS = ['#f7c843', '#5ab4ff', '#ff7d6b', '#69d58c', '#c79bff', '#ff9f45', '#55d6d0', '#ff8fc7']; // as on the name tags
   function add(name, text, pid) {
@@ -83,19 +81,22 @@
     onState: fn => { last = fn; send({ t: 'screen', open: true }); },
     onInvite: () => {}, close: () => show(false),
     goTo: pid => { show(false); send({ t: 'goto', pid }); },
+    watch: pid => { show(false); send({ t: 'watch', pid }); },
+    quick: (what, value) => { if (what !== 'time' && what !== 'fog') show(false); send({ t: 'quick', what, value }); },
   };
   function show(on) {
     if (open === on) return;
     open = on;
     lua(`setCEFTyping(${on})`);
-    if (!on) { last = null; screen?.remove(); screen = null; send({ t: 'screen', open: false }); return draw(); }
-    draw();
+    if (!on) { last = null; screen?.remove(); shade?.remove(); screen = shade = null; send({ t: 'screen', open: false }); if (watch.on) send({ t: 'pad', open: true }); return; }
+    place();
   }
   function place() {
-    screen?.remove();
+    screen?.remove(); shade?.remove();
+    shade = el('div', 'shade'); shade.onclick = () => show(false);   // a click on the game closes the panel
     if (linked) { screen = el('iframe', 'screen'); screen.src = '/ui/convoy/app/index.html'; screen.onload = () => screen?.contentWindow?.focus(); }
     else screen = el('div', 'off', el('h2', '', 'Convoy is not open'), el('p', '', 'Start the Convoy app on this PC and this screen connects by itself. You do not need to restart the game.'), btn('Back to the game', () => show(false)));
-    root.append(screen);
+    root.append(shade, screen);
   }
 
   // The strip under the tiles of the main menu.
@@ -117,24 +118,37 @@
   strip.style.display = 'none';
   root.append(strip);
 
-  function draw() {
-    stage.replaceChildren();
-    if (mode.phase) {
-      if (mode.big) stage.append(el('div', 'big' + (mode.big.length > 10 ? ' long' : ''), mode.big));
-      if (mode.task || mode.clock) stage.append(el('div', 'panel task', mode.clock && el('b', '', mode.clock), el('span', '', mode.task || '')));
-      const s = el('div', 'panel score', el('h3', '', mode.title));
-      for (const r of (Array.isArray(mode.rows) ? mode.rows : []).slice(0, 16)) s.append(el('div', r.pid === names.me ? 'me' : '', el('span', '', r.name), el('span', '', r.value)));
-      stage.append(s);
-    }
-    if (open && !screen) place();
+  // ---------- watching a friend: whose car, from where, and the way back
+  const PATHS = { left: 'M15 5l-7 7 7 7', right: 'M9 5l7 7-7 7' };
+  function arrow(way, label, step) {
+    const b = btn('', () => send({ t: 'watch', step }));
+    b.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${PATHS[way]}"/></svg>`; b.setAttribute('aria-label', label);
+    return b;
+  }
+  let speed = null, miles = false;
+  function drawWatch() {
+    speed = el('span', 'speed');
+    window.bngApi?.engineLua('settings and settings.getValue("uiUnitLength") or ""', u => { miles = u === 'imperial'; });
+    const who = el('b', '', watch.name);
+    if (watch.on) who.style.color = COLORS[(Number(watch.pid) || 0) % 8];
+    bar.replaceChildren(...(watch.on ? [el('div', 'panel watch', watch.many && arrow('left', 'Previous friend', 'back'), who, speed, watch.many && arrow('right', 'Next friend', 'next'),
+      btn('Camera: ' + watch.view, () => send({ t: 'watch', step: 'view' })), btn('Back to my car', () => send({ t: 'watch', step: 'stop' }), 'main'))] : []));
+  }
+  let turnedAt = 0;
+  function steer(name, value) {
+    if (value < .6 && value > -.6) return;
+    const step = name === 'focus_l' || name === 'focus_lr' && value < 0 ? 'back' : name === 'focus_r' || name === 'focus_lr' ? 'next' : name === 'back' ? 'stop' : name === 'ok' || name === 'focus_u' || name === 'focus_d' ? 'view' : '';
+    if (!step || Date.now() - turnedAt < 250) return;
+    turnedAt = Date.now(); send({ t: 'watch', step });
   }
   window.addEventListener('keydown', e => { if (open && (e.key === 'Escape' || e.key === 'F9')) { e.preventDefault(); e.stopPropagation(); show(false); } }, true);
 
   // Controller buttons belong to this screen while it is open, not to the game's menu behind it.
   window.addEventListener('ui_nav', e => {
-    if (!open) return;
+    if (!open && !watch.on) return;
     e.stopImmediatePropagation(); e.preventDefault();
     const { name, value } = e.detail || {}, page = screen?.contentWindow;
+    if (!open) return steer(name, value);
     if (page?.convoyNav) page.convoyNav(name, value); else if (value === 1 && (name === 'back' || name === 'ok')) show(false);
   }, true);
 
@@ -148,10 +162,9 @@
     if (kind === 'chat') return add(d.name, d.text, d.pid);
     if (kind === 'link') { if (linked === d.up) return; linked = d.up; if (open) place(); return; }
     if (kind === 'open') { if (d.what === 'chat') return openChat(); return show(!open); }
-    if (kind === 'names') names = { ...d, list: Array.isArray(d.list) ? d.list : [] };
-    if (kind === 'mode') mode = d;
-    if (kind === 'off') { mode = {}; names = { list: [] }; closeChat(); }
-    draw();
+    if (kind === 'speed') { if (speed) speed.textContent = miles ? Math.round(d / 1.609) + ' mph' : d + ' km/h'; return; }
+    if (kind === 'watch') { const was = watch.on; watch = d; if (d.on && !was && !open) send({ t: 'pad', open: true }); drawWatch(); }
+    if (kind === 'off') { watch = { on: false }; closeChat(); drawWatch(); }
   };
   // The game may not be listening yet right after it starts, so ask until it answers.
   send({ t: 'hello' });

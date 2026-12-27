@@ -4,7 +4,7 @@ const net = require('net');
 const dgram = require('dgram');
 const { EventEmitter } = require('events');
 
-const MOVE = 1, HELLO = 2, MOVE_SIZE = 96;
+const MOVE = 1, HELLO = 2, MOVE_SIZE = 66;
 
 class Link extends EventEmitter {
   constructor(token) {
@@ -64,7 +64,11 @@ class Link extends EventEmitter {
   show(kind, data) { if (this.game) this.game.write(JSON.stringify({ t: 'ui', kind, data }) + '\n'); }
   move(buf) {
     const port = this.cars.get(buf[1] + ':' + buf[2]);
-    if (port) this.udp.send(buf, port, '127.0.0.1', () => {});
+    if (!port) return;
+    // With the moment it arrived. The game only looks once per frame, and guessing that wait puts cars half a metre off.
+    const out = Buffer.allocUnsafe(MOVE_SIZE + 8);
+    buf.copy(out); out.writeDoubleLE(Date.now() / 1000, MOVE_SIZE);
+    this.udp.send(out, port, '127.0.0.1', () => {});
   }
 }
 module.exports = { Link, MOVE_SIZE };

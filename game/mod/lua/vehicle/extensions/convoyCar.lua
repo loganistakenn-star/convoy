@@ -11,22 +11,29 @@ pcall(ffi.cdef, [[
 #pragma pack(push, 1)
 typedef struct {
   uint8_t kind, pid, slot, flags; uint32_t seq; double t;
-  float p[3], d[3], u[3], v[3], w[3];
-  float steer, throttle, brake, pbrake;
+  float p[3];                 // where it is
+  int16_t d[3], u[3];         // which way it points
+  int16_t v[3], w[3], a[3];   // how fast it moves and spins, and how that speed is changing
+  int8_t steer, throttle, brake, pbrake;
   int8_t gear; uint8_t lights, ignition, pad;
+  double arrived;             // added by the app on this PC
 } convoy_move_t;
 #pragma pack(pop)
 ]])
-local SIZE = ffi.sizeof("convoy_move_t")
+local HEARD = ffi.sizeof("convoy_move_t")
+local SIZE = HEARD - 8
 local KIND_MOVE, KIND_HELLO = 1, 2
 local SEND_PERIOD = 1 / 60
+local REST_PERIOD = 0.2                -- a parked car only checks in now and then
+local AXIS, SPEED, SPIN, ACCEL, PEDAL = 1 / 32000, 1 / 64, 1 / 200, 1 / 50, 1 / 127   -- what one step of each number means
+local TOUCHED = 2                      -- flag: this car was just hit, so its speed is changing too fast to guess ahead
 
 -- How firmly a copy follows. Gentle enough that hitting it still feels like hitting a car.
-local POS_PULL, ROT_PULL = 8, 9        -- error to catch-up speed, per second
-local VEL_BLEND, ROT_BLEND = 20, 20    -- how fast the speed itself is matched, per second
+local POS_PULL, ROT_PULL = 10, 10       -- error to catch-up speed, per second
+local VEL_BLEND, ROT_BLEND = 24, 24    -- how fast the speed itself is matched, per second
 local MAX_ACC, MAX_ROT_ACC = 90, 60    -- m/s2, rad/s2
 local FREE, EASE = 0.2, 0.4            -- after an impact: seconds let go, then seconds to take hold again
-local MAX_AHEAD = 0.35                 -- never guess further ahead than this many seconds
+local MAX_AHEAD = 0.4                  -- never guess further ahead than this many seconds
 
 local mode, udp, pid, slot, port
 local jitter = 0                        -- how uneven the packets arrive, in seconds
@@ -40,28 +47,26 @@ local function good(x, limit) return x == x and x > -limit and x < limit end
 
 -- ---------------------------------------------------------------- measuring
 local vel, spin, dir, up, left = vec3(), vec3(), vec3(), vec3(), vec3()
-local spinRaw, prevSpin = vec3(), vec3()
+local spinRaw, refPos, refVel, arm, move, part = vec3(), vec3(), vec3(), vec3(), vec3(), vec3()
 
 local function measure(dt)
-  local x, y, z = obj:getVelocityXYZ()
-  vel:set(x, y, z)
-  dir:set(obj:getDirectionVector())
-  up:set(obj:getDirectionVectorUp())
+  vel:set(obj:getVelocityXYZ())
+  dir:set(obj:getDirectionVectorXYZ())
+  up:set(obj:getDirectionVectorUpXYZ())
   -- Spin, from how the car's own axis nodes move around its reference node.
+  if not refs then return end
   spinRaw:set(0, 0, 0)
-  if refs then
-    local rp, rv = vec3(obj:getNodePosition(refs.ref)), vec3(obj:getNodeVelocityVector(refs.ref))
-    for i = 1, 3 do
-      local n = refs[i]
-      local a = vec3(obj:getNodePosition(n)) - rp
-      local da = vec3(obj:getNodeVelocityVector(n)) - rv
-      local l2 = a:squaredLength()
-      if l2 > 0.01 then spinRaw = spinRaw + a:cross(da) * (0.5 / l2) end
-    end
-    local k = min(1, dt / 0.04)
-    prevSpin = prevSpin + (spinRaw - prevSpin) * k
-    spin:set(prevSpin)
+  refPos:set(obj:getNodePosition(refs.ref))
+  refVel:set(obj:getNodeVelocityVector(refs.ref))
+  for i = 1, 3 do
+    arm:set(obj:getNodePosition(refs[i])) arm:setSub(refPos)
+    move:set(obj:getNodeVelocityVector(refs[i])) move:setSub(refVel)
+    local l2 = arm:squaredLength()
+    if l2 > 0.01 then part:setCross(arm, move) part:setScaled(0.5 / l2) spinRaw:setAdd(part) end
   end
+  spinRaw:setSub(spin)
+  spinRaw:setScaled(min(1, dt / 0.04))
+  spin:setAdd(spinRaw)
 end
 
 -- Pushes the whole car by the same rigid motion, so the push itself never bends anything. The engine
@@ -304,6 +309,7 @@ end
 
 -- ---------------------------------------------------------------- following
 local got = nil            -- newest state from the owner
+local spare = ffi.new("convoy_move_t")
 local lastSeq, offset, oneWay = -1, nil, 0
 local quietFor, farFor = 0, 0
 local stats = { n = 0, err = 0, rot = 0, max = 0, jumps = 0 }
@@ -325,10 +331,10 @@ local function lights(bits)
 end
 
 local function controls(m, speed)
-  local th, br, pb = m.throttle, m.brake, m.pbrake
+  local th, br, pb = m.throttle * PEDAL, m.brake * PEDAL, m.pbrake * PEDAL
   if m.gear < 0 then th, br = br, th                       -- the copy's gearbox reverses on the brake pedal
   elseif speed < 1.5 and br > 0.05 then br, pb = 0, 1 end   -- and must not creep backwards when stopped
-  input.event("steering", m.steer, "FILTER_AI", nil, nil, nil, "ai")
+  input.event("steering", m.steer * PEDAL, "FILTER_AI", nil, nil, nil, "ai")
   input.event("throttle", th, "FILTER_AI", nil, nil, nil, "ai")
   input.event("brake", br, "FILTER_AI", nil, nil, nil, "ai")
   input.event("parkingbrake", pb, "FILTER_AI", nil, nil, nil, "ai")
@@ -342,22 +348,20 @@ local function receive()
   for _ = 1, 64 do
     local data = udp:receive()
     if not data then return end
-    if #data == SIZE then
-      local m = ffi.new("convoy_move_t")
-      ffi.copy(m, data, SIZE)
-      local ok = m.kind == KIND_MOVE and m.pid == pid and m.slot == slot and good(m.t, 1e12)
-      for i = 0, 2 do
-        ok = ok and good(m.p[i], 1e5) and good(m.d[i], 1.1) and good(m.u[i], 1.1) and good(m.v[i], 700) and good(m.w[i], 200)
-      end
-      ok = ok and good(m.steer, 1.01) and good(m.throttle, 1.01) and good(m.brake, 1.01) and good(m.pbrake, 1.01) and m.ignition <= 3
+    if #data == HEARD then
+      local m = spare
+      ffi.copy(m, data, HEARD)
+      local ok = m.kind == KIND_MOVE and m.pid == pid and m.slot == slot and good(m.t, 1e12) and good(m.arrived, 1e12)
+      for i = 0, 2 do ok = ok and good(m.p[i], 1e5) end
+      ok = ok and m.ignition <= 3
       -- Late packets are ignored. A big jump backwards means the owner's car was reloaded.
       if ok and (m.seq > lastSeq or lastSeq - m.seq > 600) then
         if m.seq < lastSeq then offset = nil end
         lastSeq = m.seq
-        got = m
+        got, spare = m, got or ffi.new("convoy_move_t")
         quietFor = 0
         -- The quickest packet so far shows how the two clocks line up; the rest is network wobble.
-        local o = socket.gettime() - m.t
+        local o = m.arrived - m.t
         if not offset or o < offset then offset = o else offset = offset + 0.0002 end
         jitter = jitter + (min(0.2, o - offset) - jitter) * 0.03
       end
@@ -365,26 +369,44 @@ local function receive()
   end
 end
 
-local tp, td, tu, tv, tw = vec3(), vec3(), vec3(), vec3(), vec3()
+local tp, td, tu, tv, tw, ta = vec3(), vec3(), vec3(), vec3(), vec3(), vec3()
+local pos, ep, er, axis, dv, dw = vec3(), vec3(), vec3(), vec3(), vec3(), vec3()
+-- Turns a direction along with the car's spin.
+local function turned(v, age)
+  axis:setCross(tw, v)
+  axis:setScaled(age)
+  v:setAdd(axis)
+  v:normalize()
+end
 local function follow(dt)
   local m = got
   local age = max(0, min(MAX_AHEAD, socket.gettime() - m.t - offset + oneWay))
-  tv:set(m.v[0], m.v[1], m.v[2])
-  tw:set(m.w[0], m.w[1], m.w[2])
-  td:set(m.d[0], m.d[1], m.d[2])
-  tu:set(m.u[0], m.u[1], m.u[2])
+  tv:set(m.v[0] * SPEED, m.v[1] * SPEED, m.v[2] * SPEED)
+  tw:set(m.w[0] * SPIN, m.w[1] * SPIN, m.w[2] * SPIN)
+  ta:set(m.a[0] * ACCEL, m.a[1] * ACCEL, m.a[2] * ACCEL)
+  td:set(m.d[0] * AXIS, m.d[1] * AXIS, m.d[2] * AXIS)
+  tu:set(m.u[0] * AXIS, m.u[1] * AXIS, m.u[2] * AXIS)
   tp:set(m.p[0], m.p[1], m.p[2])
-  -- Where the owner's car is right now, not where it was when the packet left.
-  tp = tp + tv * age
-  td = (td + tw:cross(td) * age):normalized()
-  tu = (tu + tw:cross(tu) * age):normalized()
+  -- Where the owner's car is right now, not where it was when the packet left. Its own acceleration is
+  -- part of the guess, so a delayed car holds its line through a corner and stops where its owner stops.
+  if bit.band(m.flags, TOUCHED) ~= 0 then ta:set(0, 0, 0) end
+  local slowing = ta:dot(tv)
+  local ahead = slowing < 0 and min(age, -tv:squaredLength() / slowing) or age   -- braking ends at a standstill
+  axis:setScaled2(tv, ahead) tp:setAdd(axis)
+  axis:setScaled2(ta, ahead * ahead * 0.5) tp:setAdd(axis)
+  axis:setScaled2(ta, ahead) tv:setAdd(axis)
+  turned(td, age)
+  turned(tu, age)
 
   measure(dt)
-  local pos = vec3(obj:getPosition())
-  local ep = tp - pos
+  pos:set(obj:getPositionXYZ())
+  ep:setSub2(tp, pos)
   local dist = ep:length()
-  left:set(up:cross(dir))
-  local er = (dir:cross(td) + up:cross(tu) + left:cross(tu:cross(td))) * 0.5
+  left:setCross(up, dir)
+  er:setCross(dir, td)
+  axis:setCross(up, tu) er:setAdd(axis)
+  part:setCross(tu, td) axis:setCross(left, part) er:setAdd(axis)
+  er:setScaled(0.5)
   local facing = dir:dot(td)
 
   stats.time = (stats.time or 0) + dt; stats.n = stats.n + 1; stats.err = stats.err + dist; stats.rot = stats.rot + er:length(); stats.max = max(stats.max, dist)
@@ -401,15 +423,16 @@ local function follow(dt)
 
   -- On an uneven connection the pull is softer, so the car glides instead of twitching.
   local calm = 1 / (1 + min(2, jitter * 30))
-  local dv = tv + ep * (POS_PULL * calm) - vel
-  dv = dv * min(1, dt * VEL_BLEND * calm * loose)
+  local most = MAX_ACC * loose * dt
+  dv:setScaled2(ep, POS_PULL * calm) dv:setAdd(tv) dv:setSub(vel)
+  dv:setScaled(min(1, dt * VEL_BLEND * calm * loose))
   local l = dv:length()
-  local acc = MAX_ACC * loose * dt
-  if l > acc then dv = dv * (acc / l) end
-  local dw = tw + er * ROT_PULL - spin
-  dw = dw * min(1, dt * ROT_BLEND * calm * loose)
+  if l > most then dv:setScaled(most / l) end
+  most = MAX_ROT_ACC * dt
+  dw:setScaled2(er, ROT_PULL) dw:setAdd(tw) dw:setSub(spin)
+  dw:setScaled(min(1, dt * ROT_BLEND * calm * loose))
   l = dw:length()
-  if l > MAX_ROT_ACC * dt then dw = dw * (MAX_ROT_ACC * dt / l) end
+  if l > most then dw:setScaled(most / l) end
 
   -- A parked car that is already in place is left alone so it can rest.
   if not (dist < 0.03 and er:length() < 0.01 and tv:length() < 0.05 and vel:length() < 0.05) then
@@ -433,27 +456,47 @@ function M.onBeamBroke(id)
 end
 
 -- ---------------------------------------------------------------- main loop
+local speedNow, speedWas, gain = vec3(), vec3(), vec3()
+-- How the speed is changing, over about a tenth of a second. Not during a crash: that is no steady push.
+local function feel(dt)
+  speedNow:set(obj:getVelocityXYZ())
+  if sinceTouch < 0.3 then gain:set(0, 0, 0)
+  else
+    speedWas:setSub(speedNow)
+    speedWas:setScaled(-1 / dt)
+    speedWas:setSub(gain)
+    speedWas:setScaled(min(1, dt / 0.09))
+    gain:setAdd(speedWas)
+    local l = gain:length()
+    if l > 30 then gain:setScaled(30 / l) end
+  end
+  speedWas:set(speedNow)
+end
+local function whole(x, step, most) return max(-most, min(most, math.floor((tonumber(x) or 0) / step + 0.5))) end
+local function put(to, v, step) to[0], to[1], to[2] = whole(v.x, step, 32000), whole(v.y, step, 32000), whole(v.z, step, 32000) end
+local lastLook, restTimer = 0, 0
 local function send()
   measure(SEND_PERIOD)
-  seq = seq + 1
   local e = electrics.values
-  local p = obj:getPosition()
-  out.kind, out.pid, out.slot, out.seq, out.t = KIND_MOVE, pid, slot, seq, socket.gettime()
-  out.p[0], out.p[1], out.p[2] = p.x, p.y, p.z
-  out.d[0], out.d[1], out.d[2] = dir.x, dir.y, dir.z
-  out.u[0], out.u[1], out.u[2] = up.x, up.y, up.z
-  out.v[0], out.v[1], out.v[2] = vel.x, vel.y, vel.z
-  out.w[0], out.w[1], out.w[2] = spin.x, spin.y, spin.z
-  local c = function(x) x = tonumber(x) or 0; return max(-1, min(1, x)) end
-  out.steer = c(input.state.steering and input.state.steering.val)
-  out.throttle, out.brake, out.pbrake = c(e.throttle), c(e.brake), c(e.parkingbrake)
+  put(out.d, dir, AXIS) put(out.u, up, AXIS) put(out.v, vel, SPEED) put(out.w, spin, SPIN) put(out.a, gain, ACCEL)
+  out.steer = whole(input.state.steering and input.state.steering.val, PEDAL, 127)
+  out.throttle, out.brake, out.pbrake = whole(e.throttle, PEDAL, 127), whole(e.brake, PEDAL, 127), whole(e.parkingbrake, PEDAL, 127)
   local g = e.gearIndex
   out.gear = type(g) == "number" and max(-9, min(20, g)) or 0
   local b = function(x, bitv) return x and x ~= 0 and bitv or 0 end
   out.lights = b(e.lowbeam, 1) + b(e.highbeam, 2) + b(e.signal_left_input, 4) + b(e.signal_right_input, 8) + b(e.fog, 16)
     + ((e.lightbar or 0) == 1 and 32 or 0) + ((e.lightbar or 0) == 2 and 64 or 0)
-  out.flags = b(e.horn, 1)
+  out.flags = b(e.horn, 1) + (sinceTouch < 0.3 and TOUCHED or 0)
   out.ignition = max(0, min(3, tonumber(e.ignitionLevel) or 2))
+  -- Nothing moved and no button changed: friends already know everything about this car.
+  local look = out.steer * 7 + out.throttle * 1009 + out.brake * 200003 + out.pbrake * 3000017 + out.lights * 700000001 + out.gear * 31 + out.flags * 13 + out.ignition * 17
+  restTimer = restTimer + SEND_PERIOD
+  local still = look == lastLook and sinceTouch > 1 and vel:squaredLength() < 0.0025 and spin:squaredLength() < 0.0009
+  if still and restTimer < REST_PERIOD then return end
+  lastLook, restTimer = look, 0
+  seq = seq + 1
+  out.kind, out.pid, out.slot, out.seq, out.t = KIND_MOVE, pid, slot, seq, socket.gettime()
+  out.p[0], out.p[1], out.p[2] = obj:getPositionXYZ()
   udp:send(ffi.string(out, SIZE))
 end
 
@@ -464,6 +507,7 @@ function M.updateGFX(dt)
   hitching(dt)
   if mode == "mine" then
     commitPush(dt)
+    feel(dt)
     sendTimer = sendTimer + dt
     if sendTimer >= SEND_PERIOD * 0.9 then sendTimer = 0; send() end
     watchDamage(dt)

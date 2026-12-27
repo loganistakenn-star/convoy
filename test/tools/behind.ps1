@@ -14,6 +14,9 @@ public static class Behind {
   [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int t, uint flags);
   [DllImport("user32.dll", EntryPoint="GetWindowLongPtrW")] static extern IntPtr GetLong(IntPtr h, int i);
   [DllImport("user32.dll", EntryPoint="SetWindowLongPtrW")] static extern IntPtr SetLong(IntPtr h, int i, IntPtr v);
+  [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
+  [DllImport("user32.dll")] static extern int GetWindowTextLength(IntPtr h);
+  [DllImport("user32.dll")] static extern IntPtr GetShellWindow();
   static IntPtr last = IntPtr.Zero; static HashSet<IntPtr> done = new HashSet<IntPtr>();
   public static int Push(uint[] ids) {
     var mine = new HashSet<uint>(ids); uint pid; int n = 0;
@@ -23,7 +26,11 @@ public static class Behind {
       if (mine.Contains(o) && IsWindowVisible(h) && (stolen || !done.Contains(h))) {
         SetLong(h, -20, (IntPtr)(GetLong(h, -20).ToInt64() | 0x08000000));
         SetWindowPos(h, (IntPtr)1, 0, 0, 0, 0, 0x4013); done.Add(h); n++; } return true; }, IntPtr.Zero);
-    if (stolen && last != IntPtr.Zero) SetForegroundWindow(last);
+    // The window that was in front may have been closed since. Then the next one that is not ours gets its place.
+    if (stolen && (last == IntPtr.Zero || !IsWindowVisible(last))) { last = IntPtr.Zero;
+      EnumWindows((h, p) => { uint o; GetWindowThreadProcessId(h, out o); if (!mine.Contains(o) && IsWindowVisible(h) && !IsIconic(h) && GetWindowTextLength(h) > 0 && (GetLong(h, -20).ToInt64() & 0x08000080) == 0) { last = h; return false; } return true; }, IntPtr.Zero);
+      if (last == IntPtr.Zero) last = GetShellWindow(); }
+    if (stolen) SetForegroundWindow(last);
     return n;
   }
 }

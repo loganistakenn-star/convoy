@@ -3,12 +3,12 @@ const fs = require('fs');
 const http = require('http');
 const { EventEmitter } = require('events');
 const { MOVE_SIZE } = require('./link');
-const { Modes, LIST } = require('./modes');
 
 const num = (v, lim = 1e6) => typeof v === 'number' && Number.isFinite(v) && Math.abs(v) < lim;
 const pose = p => Array.isArray(p) && p.length === 9 && p.every(v => num(v, 1e5));
 
 // Which car numbers a player may use: their own cars, 4 trailers, themselves on foot, and traffic for the host.
+const PACK = 17; // how many cars' movement fits in one internet packet
 const EXTRA = 20, WALK = 60, TRAFFIC = 100;
 const slotOk = (s, maxCars, traffic) => Number.isInteger(s) && s >= 0 && (s < maxCars || (s >= EXTRA && s < EXTRA + 4) || s === WALK || (s >= TRAFFIC && s < TRAFFIC + traffic));
 const small = (o, test) => { const e = Object.entries(o && typeof o === 'object' && !Array.isArray(o) ? o : {}); return e.length <= 200 && e.every(([k, v]) => k.length < 100 && test(v)) ? Object.fromEntries(e) : null; };
@@ -58,13 +58,13 @@ class World {
     const c = this.cars.get(pid + ':' + b[2]);
     if (!c) return null;
     const f = o => { const v = b.readFloatLE(o); return Number.isFinite(v) ? v : 0; };
-    c.pos = [f(16), f(20), f(24)]; c.vel = [f(52), f(56), f(60)];
+    c.pos = [f(16), f(20), f(24)];
     return c;
   }
   apply(pid, m) {
     if (m.t === 'env') { if (pid !== 0) return false; this.env = m.env; return true; }
     const k = pid + ':' + m.slot, c = this.cars.get(k);
-    if (m.t === 'car') this.cars.set(k, { pid, slot: m.slot, spec: m.spec, b: new Set(), l: new Map(), parts: null, hitch: null, pos: m.spec.pose.slice(0, 3), vel: [0, 0, 0] });
+    if (m.t === 'car') this.cars.set(k, { pid, slot: m.slot, spec: m.spec, b: new Set(), l: new Map(), parts: null, hitch: null, pos: m.spec.pose.slice(0, 3) });
     else if (!c) return false;
     else if (m.t === 'gone') this.cars.delete(k);
     else if (m.t === 'reset') { c.b.clear(); c.l.clear(); c.spec.pose = m.pose; }
@@ -103,11 +103,6 @@ class HostLobby extends EventEmitter {
     this.offDown = () => { this.players.get(0).ready = false; this._clearCars(0); this.emit('change'); };
     link.on('msg', this.offMsg); link.on('up', this.offUp); link.on('down', this.offDown);
     link.onMove = b => { b[1] = 0; const c = this.world.moved(0, b); if (c) this._spread(b, c, null); };
-    this.modes = new Modes({
-      cars: () => [...this.players.values()].filter(p => p.ready).map(p => { const c = this._carOf(p); return c && { pid: p.pid, name: p.name, pos: c.pos, vel: c.vel }; }).filter(Boolean),
-      tell: (pid, m) => { const p = this.players.get(pid); if (p) p.peer ? this.host.send(p.peer, m) : this.link.send(m); },
-      all: m => this._all(m), say: text => this._all({ t: 'say', text }),
-    });
     this.outbox = new Map(); // movement waiting to leave, per friend
   }
 
@@ -147,14 +142,19 @@ class HostLobby extends EventEmitter {
     return [...this.world.cars.values()].filter(c => c.pid === p.pid && c.slot < EXTRA).sort((a, b) => a.slot - b.slot)[0];
   }
   // Nearby cars are sent often and faraway ones rarely, so big lobbies do not fill the host's upload.
+  // Someone who watches a friend gets that friend's surroundings as if they were there.
   _spread(buf, car, except) {
     if (!this.host) return;
     const now = performance.now(), n = this.world.cars.size;
     const near = Math.max(16, n * 2); // ms between updates of a close car: 60 a second up to 8 cars
     for (const p of this.host.peers.values()) {
       if (p === except || p.pid === undefined) continue;
-      const me = this.players.get(p.pid), mine = me && this._carOf(me);
-      const d = mine && mine.pos ? Math.hypot(mine.pos[0] - car.pos[0], mine.pos[1] - car.pos[1]) : 0;
+      const me = this.players.get(p.pid);
+      if (!me) continue;
+      const far = c => c && c.pos ? Math.hypot(c.pos[0] - car.pos[0], c.pos[1] - car.pos[1]) : Infinity;
+      const mine = this._carOf(me), eye = me.watch != null && this.players.get(me.watch);
+      let d = mine ? far(mine) : 0;
+      if (eye) d = Math.min(d, far(this._carOf(eye)));
       const every = Math.max(p.relay ? 33 : 0, d < 150 ? near : d < 400 ? near * 3 : d < 700 ? near * 8 : 1000);
       const k = car.pid + ':' + car.slot, sent = (p.sent ??= new Map());
       if (now - (sent.get(k) || 0) < every - 6) continue;
@@ -162,7 +162,7 @@ class HostLobby extends EventEmitter {
       let box = this.outbox.get(p);
       if (!box) this.outbox.set(p, box = []);
       box.push(Buffer.from(buf));
-      if (n <= 4 || box.length === 12) this._flush(p); // 12 fit in one internet packet
+      if (n <= 4 || box.length === PACK) this._flush(p);
       else this.flushTimer ??= setTimeout(() => { this.flushTimer = null; for (const q of [...this.outbox.keys()]) this._flush(q); }, 4);
     }
   }
@@ -202,8 +202,7 @@ class HostLobby extends EventEmitter {
       if (!p.ready) this._clearCars(p.pid);
       return this.emit('change');
     }
-    if (p.pid === 0 && m.t === 'route') return this._route(m);
-    if (p.pid === 0 && m.t === 'do') return this._do(m);
+    if (m.t === 'watch') { p.watch = Number.isInteger(m.pid) && m.pid !== p.pid && this.players.has(m.pid) ? m.pid : null; return; }
     const c = check(m, this.settings.maxCars, p.pid === 0 ? this.settings.traffic || 0 : 0);
     if (!c) return;
     if (c.t === 'chat') {
@@ -221,28 +220,10 @@ class HostLobby extends EventEmitter {
       return to.peer ? this.host.send(to.peer, out) : this.link.send(out);
     }
     if (!this.world.apply(p.pid, c)) return;
-    if (c.t === 'reset') this.modes.reset(p.pid);
     this._all({ ...c, pid: p.pid }, p.pid);
     if (c.t === 'car' || c.t === 'gone') this.emit('change');
   }
   chat(text) { this._act(this.players.get(0), { t: 'chat', text }); }
-  // Things the host picks in the in-game menu.
-  _do(m) {
-    const fail = e => { this.link.send({ t: 'say', text: e.message }); this.emit('said', { name: '', text: e.message }); };
-    try {
-      if (m.what === 'stop') this.modes.stop();
-      else if (m.what === 'kick') this.kick(Number(m.pid));
-      else if (m.what === 'map') this.emit('wantMap', String(m.map));
-      else if (m.what === 'race') { this.wantRace = true; this.link.send({ t: 'route', km: Math.min(12, Math.max(1, Number(m.km) || 3)) }); }
-      else if (m.what === 'game') this.modes.start(String(m.id));
-    } catch (e) { fail(e); }
-  }
-  _route(m) {
-    if (!this.wantRace) return;
-    this.wantRace = false;
-    const ok = a => Array.isArray(a) && a.every(p => Array.isArray(p) && p.every(v => num(v, 1e5)));
-    try { this.modes.start('race', { points: ok(m.points) ? m.points : [], grid: ok(m.grid) ? m.grid : [] }); } catch (e) { this.link.send({ t: 'say', text: e.message }); }
-  }
   _clearCars(pid) {
     for (const c of [...this.world.cars.values()]) if (c.pid === pid) { this.world.apply(pid, { t: 'gone', slot: c.slot }); this._all({ t: 'gone', pid, slot: c.slot }, pid); }
   }
@@ -251,7 +232,7 @@ class HostLobby extends EventEmitter {
     if (!p) return;
     this.players.delete(pid);
     this.world.remove(pid);
-    this.modes.left(pid);
+    for (const q of this.players.values()) if (q.watch === pid) q.watch = null;
     this._names();
     this._all({ t: 'left', pid });
     this._all({ t: 'say', text: `${p.name} left` });
@@ -268,7 +249,6 @@ class HostLobby extends EventEmitter {
     this.players.get(0).ready = false;
     this._clearCars(0);
     this.link.send({ ...this._session(), info: undefined, pid: 0, udp: this.link.udpPort, mods: this.settings.mods.map(m => m.id) });
-    this.link.send({ t: 'menu', host: true, games: LIST, maps: (this.settings.maps || []).map(m => ({ map: m.path, title: m.title })), map: this.settings.map });
     this._names();
     for (const m of this.world.replay(0)) this.link.send(m);
     for (const p of this.players.values()) if (p.pid && p.drive !== undefined) this.link.send({ t: 'drive', pid: p.pid, slot: p.drive });
@@ -277,7 +257,6 @@ class HostLobby extends EventEmitter {
 
   // Everyone moves to the new map by themselves.
   change(settings) {
-    this.modes.stop();
     this.settings = settings;
     this.gen++;
     this.world = new World();
@@ -306,7 +285,6 @@ class HostLobby extends EventEmitter {
     clearInterval(this.lagTimer);
     clearInterval(this.farTimer);
     clearTimeout(this.flushTimer);
-    this.modes.stop();
     this.link.off('msg', this.offMsg); this.link.off('up', this.offUp); this.link.off('down', this.offDown);
     this.link.onMove = null;
     this.link.send({ t: 'finish' });
@@ -328,7 +306,7 @@ class GuestLobby extends EventEmitter {
     this.modIds = null; // set once the lobby's mods are in place
     guest.on('msg', m => this._fromHost(m));
     guest.onMove = b => {
-      if (!b.length || b.length % MOVE_SIZE || b.length > MOVE_SIZE * 12) return;
+      if (!b.length || b.length % MOVE_SIZE || b.length > MOVE_SIZE * PACK) return;
       for (let i = 0; i < b.length; i += MOVE_SIZE) { const one = b.subarray(i, i + MOVE_SIZE); if (one[0] === 1) link.move(one); }
     };
     let last = new Map();
@@ -349,7 +327,7 @@ class GuestLobby extends EventEmitter {
   }
   _fromHost(m) {
     if (m.t === 'session') {
-      this.session = m; this.world = new World(); this.ready = false; this.modIds = null; this.driving = new Map(); this.playing = '';
+      this.session = m; this.world = new World(); this.ready = false; this.modIds = null; this.driving = new Map();
       return this.emit('session', m); // the app fetches mods, then calls begin()
     }
     if (m.t === 'full') return this.emit('full');
@@ -367,11 +345,8 @@ class GuestLobby extends EventEmitter {
     else if (m.t === 'chat') { const c = check(m, 1); if (!c) return; m = { ...c, pid: Number(m.pid) }; }
     else if (m.t === 'hit') { if (!Array.isArray(m.dv) || m.dv.length !== 3 || !m.dv.every(v => num(v, 60))) return; }
     else if (m.t === 'far') { const at = m.at && typeof m.at === 'object' ? m.at : {}; for (const k in at) if (k.startsWith(this.session.pid + ':') || !Array.isArray(at[k]) || at[k].length !== 3 || !at[k].every(v => num(v))) delete at[k]; m = { t: 'far', at }; }
-    else if (m.t === 'grid') { if (!Array.isArray(m.pose) || m.pose.length !== 5 || !m.pose.every(v => num(v, 1e5))) return; }
-    else if (m.t === 'mode') { if (JSON.stringify(m).length > 60000) return; }
     else return;
     if (m.t === 'chat' || m.t === 'say') this.emit('said', { name: m.t === 'chat' ? this.names.find(p => p.pid === m.pid)?.name || 'Friend' : '', pid: m.pid, text: m.text });
-    if (m.t === 'mode') { const on = m.phase ? String(m.title || '').slice(0, 40) : ''; if (on !== this.playing) { this.playing = on; this.emit('change'); } }
     if (this.modIds) this.link.send(m);
   }
   chat(text) { if (this.session) this.guest.say({ t: 'chat', text, g: this.session.gen }); }
@@ -381,7 +356,6 @@ class GuestLobby extends EventEmitter {
     const s = this.session;
     this.ready = false;
     this.link.send({ t: 'session', gen: s.gen, pid: s.pid, map: s.map, maxCars: s.maxCars, traffic: 0, udp: this.link.udpPort, mods: this.modIds });
-    this.link.send({ t: 'menu', host: false });
     this.link.send({ t: 'names', list: this.names });
     for (const m of this.world.replay(s.pid)) this.link.send(m);
     for (const [pid, slot] of this.driving || []) this.link.send({ t: 'drive', pid, slot });

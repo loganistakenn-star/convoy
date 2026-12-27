@@ -11,7 +11,7 @@ const { Guest } = require('../../src/tunnel');
   console.log(`::notice::${facts.strict ? 'strict' : 'normal'} network, ${g.relay ? 'backup route' : 'direct'}, ${Date.now() - t} ms`);
   // Movement alone first, then movement while a file downloads: the download must not make cars lag.
   const calm = [], busy = []; let sent = 0, lat = calm; g.onMove = b => lat.push(performance.now() - b.readDoubleLE(8));
-  const pump = setInterval(() => { for (let i = 0; i < 2; i++) { const b = Buffer.alloc(96); b[0] = 1; b.writeDoubleLE(performance.now(), 8); g.move(b); sent++; } }, 33);
+  const pump = setInterval(() => { for (let i = 0; i < 2; i++) { const b = Buffer.alloc(66); b[0] = 1; b.writeDoubleLE(performance.now(), 8); g.move(b); sent++; } }, 33);
   await new Promise(r => setTimeout(r, 8000)); lat = busy; const t1 = Date.now();
   const f = Buffer.from(await (await fetch(`http://127.0.0.1:${g.port}/0`)).arrayBuffer()), took = Date.now() - t1;
   clearInterval(pump); await new Promise(r => setTimeout(r, 1500));

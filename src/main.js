@@ -17,7 +17,6 @@ const { Link } = require('./link');
 const { HostLobby, GuestLobby } = require('./lobby');
 const { Finder } = require('./find');
 const { check } = require('./check');
-const { LIST } = require('./modes');
 const updates = require('./update');
 const log = require('./log');
 
@@ -76,8 +75,8 @@ function view() {
     prefs: p, loaded, version: app.getVersion(), update: updater.ready, health, checking,
     recents: recents.map(r => ({ ...r, open: finder.friends.get(r.code) || null })),
     lobbies: [...finder.lobbies.values()].filter(l => l.code !== prefs.code).sort((a, b) => b.players - a.players).slice(0, 40).map(({ at, ...l }) => l), ...library, found: !!game.locate().install,
-    hosting: hosting && { ...hosting, players: lobby ? lobby.list() : [], games: LIST, playing: lobby?.modes.game?.m.title || '' },
-    joining: joining && { ...joining, players: party ? party.names : [], me: party?.session?.pid, playing: party?.playing || '' },
+    hosting: hosting && { ...hosting, players: lobby ? lobby.list() : [] },
+    joining: joining && { ...joining, players: party ? party.names : [], me: party?.session?.pid },
     said: hosting || joining ? said : [],
     play: { running: play.running, up: link.up, note: play.note, error: play.error, ready: lobby ? lobby.players.get(0).ready : !!party?.ready },
   };
@@ -139,7 +138,7 @@ function settings() {
   const files = new Set(prefs.mods);
   if (map.mod) files.add(map.mod);
   return {
-    name: prefs.lobbyName, map: map.path, mapTitle: map.title, maxPlayers: prefs.maxPlayers, maxCars: prefs.maxCars, traffic: prefs.traffic, mapMod: map.mod, maps: library.maps,
+    name: prefs.lobbyName, map: map.path, mapTitle: map.title, maxPlayers: prefs.maxPlayers, maxCars: prefs.maxCars, traffic: prefs.traffic, mapMod: map.mod,
     mods: library.mods.filter(m => files.has(m.file)).map(m => ({ ...m, fileName: path.basename(m.file) })),
   };
 }
@@ -163,7 +162,6 @@ async function openLobby() {
     said.length = 0;
     lobby.on('change', () => { push(); announce(); });
     lobby.on('said', hear);
-    lobby.on('wantMap', p => { if (library.maps.some(m => m.path === p)) { prefs.map = p; save(); changeMap(); } });
     const filePort = await lobby.serveFiles();
     const udpPort = await freeUdp(31814);
     if (gone()) return;
@@ -370,12 +368,9 @@ const calls = {
   confirmJoin(skip) { if (joining && joining.phase === 'confirm') return settle(joinRun, Array.isArray(skip) ? skip.map(Number) : []); },
   dismiss() { if (hosting?.phase === 'failed') hosting = null; if (['failed', 'ended'].includes(joining?.phase)) { joinRun++; joining = null; } push(); },
   say(t) { t = text(t, 200).trim(); if (t) (lobby || party)?.chat(t); },
-  // Games the host starts from here: { what: 'game', id }, { what: 'race', km } or { what: 'stop' }
-  play(m) { if (lobby && m && ['game', 'race', 'stop'].includes(m.what)) { lobby._do(m); push(); } },
   startGame() { if (!hosting && !joining && !link.up) { return game.running().then(r => { if (r) throw new Error('BeamNG is already open.'); installMod(false); game.launch(); }); } },
   enterAgain() { if (lobby || party) enterGame(wantMods); },
   kick(pid) { if (lobby) lobby.kick(Number(pid)); },
-  testDo(m) { if (process.env.CONVOY_TAP && lobby) lobby._do(m); },
   testLua(code) { if (process.env.CONVOY_TAP) link.send({ t: 'test', code }); }, // only the test copy of the game mod listens to this
   testPerf(name) { if (process.env.CONVOY_TAP) link.send({ t: 'perf', name }); },
   testReport() { if (process.env.CONVOY_TAP) link.send({ t: 'report' }); },

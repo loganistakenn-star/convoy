@@ -14,9 +14,9 @@ const NAMES = {
   automation_test_track: 'Automation Test Track', cliff: 'Cliff', derby: 'Derby Arenas', driver_training: 'ETK Driver Experience',
   east_coast_usa: 'East Coast, USA', gridmap_v2: 'Grid Map', hirochi_raceway: 'Hirochi Raceway', industrial: 'Industrial Site',
   italy: 'Italy', johnson_valley: 'Johnson Valley', jungle_rock_island: 'Jungle Rock Island', small_island: 'Small Island, USA',
-  smallgrid: 'Grid, Small, Pure', utah: 'Utah, USA', west_coast_usa: 'West Coast, USA', glow_city: 'Glow City', snowy_mountain: 'Snowy Mountain',
+  smallgrid: 'Grid, Small, Pure', utah: 'Utah, USA', west_coast_usa: 'West Coast, USA', snowy_mountain: 'Snowy Mountain',
 };
-const HIDDEN = new Set(['autotest', 'template', 'showroom_v2', 'showroom_v2_lighting_simple', 'garage_v2']);
+const HIDDEN = new Set(['autotest', 'template', 'showroom_v2', 'showroom_v2_lighting_simple', 'garage_v2', 'glow_city']);
 const pretty = s => s.replace(/[_-]+/g, ' ').replace(/\b[a-z]/g, c => c.toUpperCase());
 
 function locate() {

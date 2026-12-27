@@ -13,6 +13,10 @@ function handle.perf(m) M.onReport(0, jsonEncode({ perf = m.name, frames = frame
 function M.onPerf(vid, json) perfCars = perfCars or {} perfCars[tostring(vid)] = jsonDecode(json) end
 return M
 `, CAR_TAP = `
+-- Where this car was at every frame, on the clock both games share.
+local trace, clockOf, inner = {}, require("socket").gettime, M.updateGFX
+function M.updateGFX(dt) inner(dt) local p = obj:getPosition() trace[#trace + 1] = { math.floor((clockOf() % 100000) * 1e4) / 1e4, math.floor(p.x * 1e3) / 1e3, math.floor(p.y * 1e3) / 1e3, math.floor(p.z * 1e3) / 1e3 } if #trace > 4000 then trace = {} end end
+function M.trace() obj:queueGameEngineLua(string.format("convoy.onReport(%d, %q)", obj:getId(), jsonEncode({ trace = trace, mode = mode, slot = slot }))) trace = {} end
 local perf, hp = {}, (HighPerfTimer or hptimer)()
 for _, n in ipairs({ "updateGFX", "damage", "scanPart" }) do local f = M[n] if f then perf[n] = { n = 0, sum = 0, max = 0 }
   M[n] = function(...) hp:stopAndReset() f(...) local t, p = hp:stop(), perf[n] p.n, p.sum, p.max = p.n + 1, p.sum + t, math.max(p.max, t) end end end
@@ -29,7 +33,7 @@ module.exports = async plan => {
   const testMod = path.join(out, 'mod'), tail = (f, t) => { const p = path.join(testMod, f); fs.writeFileSync(p, fs.readFileSync(p, 'utf8').replace(/return M\s*$/, t)); };
   fs.rmSync(testMod, { recursive: true, force: true }); fs.cpSync(process.env.MOD || path.join(root, 'game/mod'), testMod, { recursive: true });
   tail('lua/ge/extensions/convoy.lua', GE_TAP); tail('lua/vehicle/extensions/convoyCar.lua', CAR_TAP);
-  const start = (port, env) => { const p = spawn(require('electron'), [root, `--remote-debugging-port=${port}`], { env: { ...process.env, ...env } }); p.stderr.on('data', d => /Error/i.test(d) && !/DevTools|gpu|cache/i.test(d) && console.log(String(d).slice(0, 300))); return p; };
+  const start = (port, env) => { const p = spawn(require('electron'), ['-r', path.join(__dirname, 'lag.js'), root, `--remote-debugging-port=${port}`], { env: { ...process.env, ...env } }); p.stderr.on('data', d => /Error/i.test(d) && !/DevTools|gpu|cache/i.test(d) && console.log(String(d).slice(0, 300))); return p; };
   // Neither game is the player's own: each has its own folder, ports and settings.
   const ports = [25389, 25390];
   const apps = [0, 1].map(i => start(9414 + i, { CONVOY_PROFILE: path.join(out, 'p' + (i + 1)), CONVOY_TAP: taps[i], CONVOY_NO_GAME: '1', CONVOY_PORT: String(ports[i]), ...(i ? extra : {}) }));
@@ -69,6 +73,21 @@ module.exports = async plan => {
         Object.values(r.cars).filter(c => c.mode).map(c => c.mode + ' ' + Object.entries(c).filter(([, v]) => v.n).map(([k, v]) => `${k} ${(v.sum / v.n).toFixed(3)}/${v.max.toFixed(1)}`).join(' ')).join('; '));
     }
   };
+  // How far the friend's copy is from the real car at the same moment, which is what a player sees.
+  const every = code => `for _, n in ipairs(scenetree.findClassObjects("BeamNGVehicle") or {}) do local v = scenetree.findObject(n) if v then v:queueLuaCommand("if convoyCar and convoyCar.trace then ${code} end") end end`;
+  const fresh = async () => { for (const X of [A, B]) await X.call('testLua', every('convoyCar.trace()')); await wait(900); };
+  const truth = async what => {
+    const from = taps.map(f => fs.statSync(f).size); await fresh();
+    const [a, b] = taps.map((f, i) => fs.readFileSync(f).subarray(from[i]).toString().trim().split('\n').map(l => JSON.parse(l).data).filter(d => d && d.trace && d.trace.length > 20));
+    const line = (own, copy, who) => { if (!own || !copy) return console.log(what, who, 'missing');
+      const d = [], fps = copy.trace.length / (copy.trace.at(-1)[0] - copy.trace[0][0]); let k = 0;
+      for (const [t, ...p] of copy.trace) { while (k < own.trace.length - 1 && own.trace[k + 1][0] < t) k++; const x = own.trace[k], y = own.trace[k + 1]; if (!y || x[0] > t) continue; const f = (t - x[0]) / (y[0] - x[0]); d.push(Math.hypot(...p.map((v, i) => v - x[i + 1] - (y[i + 1] - x[i + 1]) * f)) * 100); }
+      d.sort((x, y) => x - y); console.log(what.padEnd(16), who, `off by ${(d.reduce((x, y) => x + y, 0) / d.length).toFixed(0)} cm avg, 95% ${d[Math.floor(d.length * .95)]?.toFixed(0)}, worst ${d.at(-1)?.toFixed(0)}, ${fps.toFixed(0)} fps`); };
+    // Each player's car that moved the most, and the other game's copy of that same car.
+    const far = t => Math.max(...[1, 2].map(i => { const v = t.map(x => x[i]); return Math.max(...v) - Math.min(...v); }));
+    const pair = (mine, theirs, who) => { const own = mine.filter(d => d.mode === 'mine').sort((x, y) => far(y.trace) - far(x.trace))[0]; line(own, theirs.find(d => d.mode === 'theirs' && d.slot === own?.slot), who); };
+    pair(a, b, 'host  '); pair(b, a, 'friend');
+  };
   const report = async what => {
     const read = f => { const s = fs.readFileSync(f, 'utf8').trim().split('\n').slice(-12).map(x => JSON.parse(x)); const last = {}; for (const r of s) last[r.vid] = r; return Object.values(last); };
     await A.call('testReport'); await link2(); await wait(800); const a = read(taps[0]), b = read(taps[1]);
@@ -77,7 +96,7 @@ module.exports = async plan => {
     d(a.filter(r => r.own).at(-1), b.filter(r => !r.own).at(-1), 'host '); d(b.filter(r => r.own).at(-1), a.filter(r => !r.own).at(-1), 'friend');
   };
   const link2 = () => B.call('testReport');
-  try { const said = f => fs.readFileSync(f, 'utf8').split('\n').filter(l => /convoytest|\|E\|.*convoy/.test(l)).map(l => l.slice(0, 300)); await plan({ A, B, out, logA: () => said(path.join(games[0].user, 'current/beamng.log')), logB: () => said(path.join(games[1].user, 'current/beamng.log')), a: rl(25301), b: rl(25302), report, perf, wait }); } catch (e) { console.log('FAILED', e.stack); }
+  try { const said = f => fs.readFileSync(f, 'utf8').split('\n').filter(l => /convoytest|\|E\|.*convoy/.test(l)).map(l => l.slice(0, 300)); await plan({ A, B, out, logA: () => said(path.join(games[0].user, 'current/beamng.log')), logB: () => said(path.join(games[1].user, 'current/beamng.log')), a: rl(25301), b: rl(25302), report, perf, truth, fresh, wait }); } catch (e) { console.log('FAILED', e.stack); }
   if (process.env.KEEP) return process.exit();
   await B.call('leave'); await A.call('closeLobby'); stop(); setTimeout(() => process.exit(), 800);
 };

@@ -16,7 +16,7 @@ local others = {}          -- "pid:slot" -> { pid, slot, spec, vid, damage }
 local owner = {}           -- vehicle id -> key in others
 local names, lag = {}, {}
 local driving = {}         -- pid -> the slot that player is sitting in
-local mode = nil           -- the running game mode, as the host last described it
+local watch = nil          -- whose car I am looking at, see 'watching a friend'
 local hold = { size = 1, far = 400, on = true }   -- how the player wants name tags, from the app
 local hitches = {}         -- hitched pairs, so copies can be hooked up when they appear
 local envSent, envAt = nil, 0
@@ -27,7 +27,7 @@ local makingCopy = false
 -- ---------------------------------------------------------------- the line to the app
 local function send(t) if lobby then t.g = lobby.gen end if conn and trusted then outbuf[#outbuf + 1] = jsonEncode(t) .. "\n" end end
 
-local clearOthers, overlay
+local clearOthers, overlay, stopWatching
 local function drop()
   if conn then conn:close() end
   if connecting then connecting:close() end
@@ -345,10 +345,11 @@ local function enter()
 end
 
 function handle.session(m)
+  stopWatching()
   clearOthers()
   mine, soon, names, lag, ready = {}, {}, {}, {}, false
   lobby = { pid = m.pid, map = m.map, maxCars = m.maxCars, udp = m.udp, gen = m.gen, traffic = m.traffic or 0 }
-  mode, hitches, envSent, driving = nil, {}, nil, {}
+  hitches, envSent, driving = {}, nil, {}
   for _, mod in ipairs(m.mods or {}) do
     if type(mod) == "string" then
       if not core_modmanager.getMods()[mod] then pcall(core_modmanager.workOffChangedMod, "/mods/" .. mod .. ".zip", "added") end
@@ -370,7 +371,6 @@ function handle.prefs(m)
 end
 function handle.names(m)
   names = {}
-  overlay('names', { me = lobby and lobby.pid, list = m.list })
   for _, p in ipairs(m.list or {}) do names[p.pid] = tostring(p.name) end
 end
 function handle.car(m)
@@ -412,7 +412,6 @@ end
 function handle.drive(m) driving[m.pid] = m.slot end
 function handle.say(m) overlay('chat', { text = tostring(m.text) }) end
 function handle.chat(m) overlay('chat', { name = names[m.pid] or 'Friend', pid = m.pid, text = tostring(m.text), mine = lobby and m.pid == lobby.pid }) end
-function handle.menu(m) overlay('menu', m) end
 function handle.parts(m)
   local o = others[key(m.pid, m.slot)]
   if not o then return end
@@ -458,21 +457,31 @@ local function shareEnv()
   end
 end
 
--- Cars far away are put to sleep, which keeps big lobbies fast.
-local function myPlace()
+-- Cars far away are put to sleep, which keeps big lobbies fast. When the game struggles, that starts
+-- closer by; when it runs well again, further out. Never closer than you would notice.
+local FAR_MOST, FAR_LEAST = 700, 300
+local sleepAt, frame = FAR_MOST, 1 / 60
+local function eye()
+  local o = watch and others[watch.key]
+  if o then
+    local veh = o.vid and not o.asleep and getObjectByID(o.vid)
+    if veh then return veh:getPosition() end
+    if o.at then return vec3(o.at[1], o.at[2], o.at[3]) end
+  end
   local v = getPlayerVehicle(0)
   return v and v:getPosition() or core_camera.getPosition()
 end
 function handle.far(m)
   if not ready then return end
-  local me = myPlace()
+  if frame > 1 / 26 then sleepAt = math.max(FAR_LEAST, sleepAt - 60) elseif frame < 1 / 45 then sleepAt = math.min(FAR_MOST, sleepAt + 20) end
+  local me = eye()
   for k, p in pairs(m.at or {}) do
     local o = others[k]
     local veh = o and o.vid and getObjectByID(o.vid)
     if veh then
       local d = me:distance(vec3(p[1], p[2], p[3]))
-      if d > 700 and not o.asleep then o.asleep = true veh:setActive(0)
-      elseif d < 550 and o.asleep then
+      if d > sleepAt and not o.asleep then o.asleep = true veh:setActive(0)
+      elseif d < sleepAt - 120 and o.asleep then
         o.asleep = nil
         veh:setActive(1)
         o.spec.pose[1], o.spec.pose[2], o.spec.pose[3] = p[1], p[2], p[3] + 0.3
@@ -484,70 +493,177 @@ function handle.far(m)
   end
 end
 
--- ---------------------------------------------------------------- game modes: the host's app decides, this shows it
-local function eachOfMine(cmd)
-  for vid, m in pairs(mine) do
-    local veh = m.slot < EXTRA and getObjectByID(vid)
-    if veh then veh:queueLuaCommand(cmd) end
+-- ---------------------------------------------------------------- watching a friend
+-- The game's free camera, steered from here. Your own car stays parked where you left it.
+local VIEWS = { "Chase", "Trackside", "Roof", "Circle" }
+local PARKED = { "accelerate", "brake", "accelerate_brake", "steer_left", "steer_right", "steering", "clutch", "parkingbrake", "parkingbrake_toggle", "toggleCamera", "switch_next_vehicle", "switch_previous_vehicle", "switch_camera_next", "switch_camera_prev" }
+local padMenu
+local function carOf(pid)
+  local best
+  for k, o in pairs(others) do
+    if o.pid == pid and o.slot < EXTRA or o.pid == pid and o.slot == WALK then
+      if driving[pid] == o.slot then return k end
+      if not best or o.slot < others[best].slot then best = k end
+    end
   end
+  return best
 end
-function handle.mode(m)
-  local before = mode
-  mode = m.phase and m or nil
-  local hold = mode and mode.hold and mode.hold[tostring(lobby.pid)] or false
-  if hold ~= (before and before.held or false) then eachOfMine(string.format("controller.setFreeze(%d)", hold and 1 or 0)) end
-  if mode then mode.held = hold end
-  overlay('mode', mode or {})
+local function watchable()
+  local list, seen = {}, {}
+  for _, o in pairs(others) do if not seen[o.pid] and carOf(o.pid) then seen[o.pid] = true list[#list + 1] = o.pid end end
+  table.sort(list)
+  return list
 end
-function handle.grid(m)
+local function showWatch() overlay('watch', watch and { on = true, pid = watch.pid, name = names[watch.pid] or 'Friend', view = VIEWS[watch.view], many = #watchable() > 1 } or { on = false }) end
+local function startWatching(pid)
+  if not lobby or not ready or not carOf(pid) then return ui_message("That friend has no car on the map yet.", 4, "convoy") end
+  local old = watch
+  watch = { pid = pid, key = carOf(pid), view = old and old.view or 1, turn = 0, gone = 0, fov = old and old.fov or core_camera.getFovDeg() }
+  if not old then
+    core_input_actionFilter.setGroup('convoyWatch', PARKED)
+    core_input_actionFilter.addAction(0, 'convoyWatch', true)
+    local veh = getPlayerVehicle(0)
+    if veh then veh:queueLuaCommand("input.event('throttle', 0, 1) input.event('brake', 0, 1) input.event('parkingbrake', 1, 1)") end
+    commands.setFreeCamera()
+  end
+  send({ t = 'watch', pid = pid })
+  showWatch()
+end
+stopWatching = function()
+  if not watch then return end
+  local fov = watch.fov
+  watch = nil
+  core_input_actionFilter.addAction(0, 'convoyWatch', false)
+  if commands.isFreeCamera() then core_camera.setFOV(0, fov) commands.setGameCamera() end
   local veh = getPlayerVehicle(0)
-  if not veh or not mine[veh:getID()] then return end
-  spawn.safeTeleport(veh, vec3(m.pose[1], m.pose[2], m.pose[3]), quatFromDir(vec3(m.pose[4], m.pose[5], 0):normalized(), vec3(0, 0, 1)), true, nil, true)
+  if veh then veh:queueLuaCommand("input.event('parkingbrake', 0, 1)") end
+  if lobby then send({ t = 'watch' }) end
+  if padMenu then padMenu(false) end
+  showWatch()
 end
--- Picks a route along the map's roads, starting near the host.
-function handle.route(m)
-  local g = map.getMap()
-  local start, other = map.findClosestRoad(myPlace())
-  local path, seen, len = {}, {}, 0
-  if g and start and g.nodes[start] then
-    math.randomseed(os.time())
-    local n, dir = start, nil
-    while n and len < m.km * 1000 + 60 do
-      path[#path + 1] = vec3(g.nodes[n].pos)
-      seen[n] = true
-      local best, score
-      for to, link in pairs(g.nodes[n].links) do
-        if not seen[to] and g.nodes[to] and (link.drivability or 1) > 0.5 then
-          local d = (g.nodes[to].pos - g.nodes[n].pos):normalized()
-          local s = (dir and d:dot(dir) or 0) + math.random() * 0.8 + math.min(g.nodes[to].radius or 3, 6) * 0.15 + (tableSize(g.nodes[to].links) > 1 and 1 or 0)
-          if not best or s > score then best, score = to, s end
-        end
-      end
-      if best then
-        dir = (g.nodes[best].pos - g.nodes[n].pos):normalized()
-        len = len + g.nodes[best].pos:distance(g.nodes[n].pos)
-      end
-      n = best
+local function watchStep(what)
+  if not watch then return end
+  if what == 'view' then watch.view = watch.view % #VIEWS + 1 watch.spot, watch.heading = nil, nil return showWatch() end
+  local list, at = watchable(), 1
+  for i, pid in ipairs(list) do if pid == watch.pid then at = i end end
+  if #list > 0 then startWatching(list[(at - 1 + (what == 'back' and -1 or 1)) % #list + 1]) end
+end
+
+local UP = vec3(0, 0, 1)
+local function lookFrom(from, at, fov)
+  local dir = at - from
+  dir:normalize()
+  local q = quatFromDir(dir, UP)
+  return from, q, fov
+end
+-- Pulls the camera in when a wall or hill is in the way.
+local function clear(at, from)
+  local d = from - at
+  local l = d:length()
+  d:normalize()
+  local hit = castRayStatic(at, d, l + 0.4)
+  return hit < l + 0.4 and at + d * math.max(1, hit - 0.4) or from
+end
+local function pickSpot(at, vel)
+  local s = vel:length()
+  local go = s > 3 and vel / s or vec3(1, 0, 0)
+  go.z = 0
+  go:normalize()
+  local side = vec3(go.y, -go.x, 0)
+  -- Try a few places beside the road ahead, and take the first with a free view of the car.
+  for i = 0, 7 do
+    local p = at + go * (18 + math.min(60, s * 1.5) - i * 4) + side * ((i % 2 == 0 and 1 or -1) * (watch.side or 1) * (8 + i))
+    local z = be:getSurfaceHeightBelow(vec3(p.x, p.y, p.z + 6))
+    if z > -1e6 and math.abs(z - at.z) < 15 then
+      p.z = z + 2.2
+      local d = at - p
+      local l = d:length()
+      d:normalize()
+      if castRayStatic(p, d, l) > l - 2 then watch.side = -(watch.side or 1) return p end
     end
   end
-  if len < 500 then return send({ t = "route", points = {} }) end
-  local function at(want)
-    local gone = 0
-    for i = 2, #path do
-      local d = path[i]:distance(path[i - 1])
-      if gone + d >= want then return path[i - 1] + (path[i] - path[i - 1]) * ((want - gone) / d), (path[i] - path[i - 1]):normalized() end
-      gone = gone + d
+  return at - go * 12 + UP * 4
+end
+local function watchCamera(dt)
+  if not watch then return end
+  if not commands.isFreeCamera() then return stopWatching() end  -- the player picked another camera
+  watch.key = carOf(watch.pid)
+  local o = watch.key and others[watch.key]
+  local veh = o and o.vid and getObjectByID(o.vid)
+  if not veh or o.asleep then
+    watch.gone = watch.gone + dt
+    if watch.gone > (o and 12 or 4) then stopWatching() end
+    return
+  end
+  watch.gone = 0
+  if clock > (watch.told or 0) then watch.told = clock + 0.2 be:queueJS('window.convoyUi&&window.convoyUi("speed",' .. math.floor(veh:getVelocity():length() * 3.6 + 0.5) .. ')') end
+  local vel, dir, up = veh:getVelocity(), vec3(veh:getDirectionVector()), vec3(veh:getDirectionVectorUp())
+  local half, at = 2.3, vec3(veh:getPosition())
+  if be:getObjectOOBBIsInitialized(o.vid) then
+    at:set(be:getObjectOOBBCenterXYZ(o.vid))
+    local x, y, z = be:getObjectOOBBHalfExtentsXYZ(o.vid)
+    half = math.max(x, y, z)
+    watch.roof = math.min(x, y, z)
+  end
+  local view, from, q, fov = VIEWS[watch.view], nil, nil, 60
+  if view == "Chase" or view == "Circle" then
+    local want = vec3(dir.x, dir.y, 0)
+    if vel:length() > 4 and vel:dot(dir) > 0 then want = vec3(vel.x, vel.y, 0) end
+    if want:length() < 0.1 then want = watch.heading or vec3(0, 1, 0) end
+    want:normalize()
+    if view == "Circle" then
+      watch.turn = watch.turn + dt * 0.25
+      want = vec3(math.sin(watch.turn), math.cos(watch.turn), 0)
+      watch.heading = want
+    else
+      local h = watch.heading or want
+      watch.heading = h + (want - h) * math.min(1, dt * 4)
+      if watch.heading:length() < 0.1 then watch.heading = want end
+      watch.heading:normalize()
     end
-    return path[#path], (path[#path] - path[#path - 1]):normalized()
+    local target = at + UP * 0.5
+    from, q = lookFrom(clear(target, at - watch.heading * (half * 2.1 + 1.8) + UP * (half * 0.55 + 0.9)), target)
+  elseif view == "Roof" then
+    from = at + up * ((watch.roof or 0.8) + 0.35) - dir * 0.2
+    q = quatFromDir(dir, up)
+    fov = 75
+  else
+    local d = watch.spot and watch.spot:distance(at)
+    if d then
+      local to = at - watch.spot
+      watch.blocked = castRayStatic(watch.spot, to / math.max(d, 0.1), d) < d - 2.5 and (watch.blocked or 0) + dt or 0
+    end
+    if not d or d > 95 or d > 45 and (at - watch.spot):dot(vel) > 0 or watch.blocked > 0.6 then watch.spot, watch.blocked = pickSpot(at, vel), 0 end
+    d = math.max(3, watch.spot:distance(at))
+    from, q = lookFrom(watch.spot, at)
+    fov = math.max(10, math.min(65, math.deg(2 * math.atan(half * 1.9 / d))))
   end
-  local points, grid = {}, {}
-  for d = 60 + 150, len, 150 do local p = at(d) points[#points + 1] = { p.x, p.y, p.z } end
-  for i = 0, 31 do
-    local p, d = at(math.max(1, 56 - math.floor(i / 2) * 7))
-    local side = vec3(d.y, -d.x, 0) * (i % 2 == 0 and 1.8 or -1.8)
-    grid[#grid + 1] = { p.x + side.x, p.y + side.y, p.z + 0.5, d.x, d.y }
-  end
-  send({ t = "route", points = points, grid = grid })
+  core_camera.setFOV(0, fov)
+  core_camera.setPosRot(0, from.x, from.y, from.z, q.x, q.y, q.z, q.w)
+  -- The camera was already placed for this frame, so move it along with the car right away.
+  if setCameraPosRotFovNearClipC then setCameraPosRotFovNearClipC(from.x, from.y, from.z, q.x, q.y, q.z, q.w, fov, 0.1) end
+end
+
+-- ---------------------------------------------------------------- quick buttons on the Convoy screen
+local quick = {}
+local function facing(veh) return quatFromDir(vec3(veh:getDirectionVector()):z0():normalized(), UP) end
+function quick.repair(veh) spawn.safeTeleport(veh, veh:getPosition(), facing(veh), nil, nil, nil, nil, true) end
+function quick.flip(veh) spawn.safeTeleport(veh, veh:getPosition(), facing(veh), nil, nil, nil, nil, false) end
+function quick.road(veh) spawn.teleportToLastRoad(veh, { resetVehicle = false }) end
+function quick.cars() core_vehicles.openSelectorUI() end
+-- The host's sky is everyone's sky, see shareEnv.
+local TIMES = { morning = 0.79, noon = 0, sunset = 0.235, night = 0.5 }
+local clearAir
+local function sky(change)
+  local now = lobby.pid == 0 and core_environment.getState()
+  if now then change(now) core_environment.setState(now) end
+end
+function quick.time(_, v) if TIMES[v] then sky(function(now) now.time, now.play = TIMES[v], false end) end end
+function quick.fog(_, v)
+  sky(function(now)
+    if v == true then clearAir = clearAir or now.fogDensity now.fogDensity = 25
+    else now.fogDensity, clearAir = clearAir or 1, nil end
+  end)
 end
 
 -- ---------------------------------------------------------------- the menu and chat inside the game
@@ -567,7 +683,7 @@ function M.chat() if lobby then overlay('open', { what = 'chat' }) end end
 -- The Convoy screen can be used with a controller, also where the game itself has no menu open.
 local PAD = { "menu_item_up", "menu_item_down", "menu_item_left", "menu_item_right", "menu_item_select", "menu_item_back", "menu_item_focus_ud", "menu_item_focus_lr" }
 local padWas
-local function padMenu(on)
+padMenu = function(on)
   local b, prefix = core_input_bindings, core_input_actions and core_input_actions.menuIndependentPrefix
   if not b or not b.setMenuActionsEnabled or not prefix or on == (padWas ~= nil) then return end
   local want = padWas
@@ -588,7 +704,7 @@ function M.ui(text)
     overlay("link", { up = trusted })
     if trusted then outbuf[#outbuf + 1] = '{"t":"screen","open":false}\n' end
   end
-  if m.t == "screen" then local ok, why = pcall(padMenu, m.open) if not ok then log("E", "convoy", tostring(why)) end end
+  if m.t == "screen" or m.t == "pad" then local ok, why = pcall(padMenu, m.open) if not ok then log("E", "convoy", tostring(why)) end end
   if m.t == "call" or m.t == "screen" then
     -- Passed on as it came: Lua cannot tell an empty list from an empty object.
     if conn and trusted then outbuf[#outbuf + 1] = text:gsub("[\r\n]", " ") .. "\n" end
@@ -597,18 +713,28 @@ function M.ui(text)
   if not lobby then return end
   if m.t == "hello" then for k, d in pairs(shown) do overlay(k, d) end return end
   if m.t == "goto" then
-    if mode and mode.phase then return ui_message("You cannot do that during a game.", 4, "convoy") end
-    for _, o in pairs(others) do
-      if o.pid == m.pid and o.slot < EXTRA then
-        local veh, to = getPlayerVehicle(0), o.vid and getObjectByID(o.vid)
-        local p = o.asleep and o.at and vec3(o.at[1], o.at[2], o.at[3]) or to and to:getPosition()
-        if veh and p then spawn.safeTeleport(veh, p + vec3(4, 0, 0.5), nil, nil, nil, nil, nil, false) end
-        return
-      end
+    stopWatching()
+    local k = carOf(m.pid)
+    local o, veh = k and others[k], getPlayerVehicle(0)
+    local to = o and o.vid and getObjectByID(o.vid)
+    local p = o and (o.asleep and o.at and vec3(o.at[1], o.at[2], o.at[3]) or to and to:getPosition())
+    if veh and p then spawn.safeTeleport(veh, p + vec3(4, 0, 0.5), nil, nil, nil, nil, nil, false) end
+    return
+  end
+  if m.t == "watch" then
+    if type(m.pid) == "number" then return startWatching(m.pid) end
+    if m.step == "stop" then return stopWatching() end
+    return watchStep(m.step)
+  end
+  if m.t == "quick" then
+    local veh = getPlayerVehicle(0)
+    if quick[m.what] and ready and (veh or m.what == "cars") then
+      if m.what ~= "time" and m.what ~= "fog" then stopWatching() end
+      quick[m.what](veh, m.value)
     end
     return
   end
-  if m.t == "chat" or m.t == "do" then send(m) end
+  if m.t == "chat" then send(m) end
 end
 function handle.report() for _, t in ipairs({ mine, owner }) do for vid in pairs(t) do
   local veh = getObjectByID(vid)
@@ -616,8 +742,8 @@ function handle.report() for _, t in ipairs({ mine, owner }) do for vid in pairs
 end end end
 
 function M.leave()
-  if mode and mode.held then eachOfMine("controller.setFreeze(0)") end
-  mode, hitches, shown = nil, {}, {}
+  stopWatching()
+  hitches = {}
   overlay('off', {})
   shown = {}
   clearOthers()
@@ -655,7 +781,6 @@ end
 function M.onVehicleResetted(vid)
   local m = mine[vid]
   local veh = getObjectByID(vid)
-  if m and mode and mode.held then veh:queueLuaCommand("controller.setFreeze(1)") end
   if m and veh then send({ t = "reset", slot = m.slot, pose = pose(veh) }) end
 end
 function M.onVehicleActiveChanged(vid, active)
@@ -673,6 +798,7 @@ function M.onWorldReadyState(state)
   end
 end
 function M.onClientEndMission()
+  stopWatching()
   mine, soon, owner, arriving = {}, {}, {}, nil
   if dropTags then dropTags() end
   for _, o in pairs(others) do o.vid = nil end
@@ -708,29 +834,25 @@ end
 dropTags = clearTags
 local function utf8Length(s) local _, n = s:gsub("[^\128-\191]", "") return n end
 local FONT = "ui/common/Overpass/static/Overpass-Bold.ttf"
--- One line: a colour mark, the name, and what matters right now (it, police).
-local function tagDesign(name, color, note, fill)
+-- One line: a colour mark and the name.
+local function tagDesign(name, color)
   local wide = math.min(620, utf8Length(name) * 33 + 24)
-  local noteWide = note ~= "" and utf8Length(note) * 21 + 30 or 0
-  local width = 26 + 12 + 18 + wide + noteWide + 20
-  local row = {
-    { type = "box", radius = 6, color = fill and "#ffffff" or color, style = { width = 12, height = 52 } },
-    { type = "text", text = name, font = FONT, fontSize = 52, color = "#ffffff", fit = "shrink", textAlign = "left", style = { width = wide, height = 62 } },
-  }
-  if note ~= "" then row[#row + 1] = { type = "text", text = note, font = FONT, fontSize = 34, color = fill and "#ffffff" or "#c9d0d3", fit = "shrink", textAlign = "right", style = { width = noteWide, height = 44 } } end
-  return { name = "Convoy tag", type = "mptag", size = { width + 24, 112 }, root = { children = {
-    { type = "box", radius = 20, color = fill or "#14181bd9", shadow = { color = "#00000099", blur = 12, dy = 4 }, style = { position = "absolute", left = 12, top = 8, right = 12, bottom = 12 } },
-    { type = "group", style = { flexDirection = "row", alignItems = "center", width = "100%", height = "100%", paddingLeft = 32, paddingRight = 28, paddingBottom = 4, gap = 14 }, children = row },
+  return { name = "Convoy tag", type = "mptag", size = { wide + 100, 112 }, root = { children = {
+    { type = "box", radius = 20, color = "#14181bd9", shadow = { color = "#00000099", blur = 12, dy = 4 }, style = { position = "absolute", left = 12, top = 8, right = 12, bottom = 12 } },
+    { type = "group", style = { flexDirection = "row", alignItems = "center", width = "100%", height = "100%", paddingLeft = 32, paddingRight = 28, paddingBottom = 4, gap = 14 }, children = {
+      { type = "box", radius = 6, color = color, style = { width = 12, height = 52 } },
+      { type = "text", text = name, font = FONT, fontSize = 52, color = "#ffffff", fit = "shrink", textAlign = "left", style = { width = wide, height = 62 } },
+    } },
   } } }
 end
-local function tagFor(key, look, name, color, note, fill)
+local function tagFor(key, name, color)
   local t = tags[key]
-  if t and t.look == look then return t end
-  local id = drawer:create(jsonEncode(tagDesign(name, color, note, fill)), false)
+  if t and t.look == name then return t end
+  local id = drawer:create(jsonEncode(tagDesign(name, color)), false)
   if not id or id == 0 then return t end
   drawer:render(id, "{}")
   if t then drawer:destroy(t.id) end
-  t = { id = id, look = look, show = t and t.show or 0 }
+  t = { id = id, look = name, show = t and t.show or 0 }
   tags[key] = t
   return t
 end
@@ -749,7 +871,7 @@ end
 local function drawTags(dt)
   local r = tagDrawer()
   if not r then return end
-  local hidden = not hold.on or photoModeOpen or (mode and mode.hideNames)
+  local hidden = not hold.on or photoModeOpen or (watch and VIEWS[watch.view] == "Roof")
   camPos:set(core_camera.getPositionXYZ())
   local seen = {}
   for vid, k in pairs(owner) do
@@ -758,12 +880,7 @@ local function drawTags(dt)
       local x, y, z = topOf(veh, vid)
       spot:set(x, y, z)
       local d = camPos:distance(spot)
-      local role = mode and mode.roles and mode.roles[tostring(o.pid)]
-      -- Drawing the picture is slow, so it only holds things that rarely change.
-      local note = role == "it" and "IT" or role == "cop" and "POLICE" or ""
-      local fill = role == "it" and "#c53428f0" or role == "cop" and "#2259cff0" or nil
-      local name = names[o.pid] or "Friend"
-      local t = tagFor(k, name .. "|" .. note .. "|" .. tostring(fill), name, COLORS[o.pid % 8], note, fill)
+      local t = tagFor(k, names[o.pid] or "Friend", COLORS[o.pid % 8])   -- drawn once, only when the name changes
       if t then
         seen[k] = true
         -- A parked spare car only shows its owner up close.
@@ -779,9 +896,9 @@ local function drawTags(dt)
   for k, t in pairs(tags) do if not seen[k] then r:destroy(t.id) tags[k] = nil end end
 end
 
-local yellow, faint = ColorF(1, 0.8, 0.25, 0.55), ColorF(1, 0.8, 0.25, 0.18)
 function M.onUpdate(dt)
   clock = clock + (dt or 0)
+  frame = frame + ((dt or 0) - frame) * 0.02
   pump()
   if clock > overlayAt then overlayAt = clock + 2 keepOverlay() end
   if lobby and arriving and (park() or clock > arriving + 4) then enter() end
@@ -797,14 +914,9 @@ function M.onUpdate(dt)
       if s ~= m.paint then m.paint = s send({ t = "paint", slot = m.slot, paints = p }) end
     end
   end
-  local mark = mode and mode.points and mode.points[(mode.next and mode.next[tostring(lobby.pid)] or 0) + 1]
-  if mark then
-    local p = vec3(mark[1], mark[2], mark[3])
-    debugDrawer:drawCylinder(p, p + vec3(0, 0, 60), 0.8, yellow)
-    debugDrawer:drawCylinder(p, p + vec3(0, 0, 0.4), 9, faint)
-  end
   drawTags(dt or 0)
 end
+function M.onPreRender(dt) if watch then watchCamera(dt or 0) end end
 function M.onInit() setExtensionUnloadMode(M, "manual") end
 function M.onExtensionUnloaded() drop() end
 function M.onExit() drop() end

@@ -16,7 +16,7 @@ const CHUNK = 8 * 1024;
 const HIGH = 128 * 1024, LOW = 32 * 1024;    // slow a download down past this much queued data
 const UDP_BACKLOG = 96 * 1024;               // drop stale movement data instead of building lag
 const MAX_STREAMS = 16;
-const VERSION = 3;
+const VERSION = 4;
 
 try { ndc.setSctpSettings({ sendBufferSize: 4 << 20, recvBufferSize: 4 << 20 }); } catch {}
 

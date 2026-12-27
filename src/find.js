@@ -7,7 +7,7 @@ const { EventEmitter } = require('events');
 const { derive, seal, open, normalize } = require('./code');
 const { BROKERS } = require('./signal');
 
-const PUBLIC = 'cnvy1/public', VERSION = 3;
+const PUBLIC = 'cnvy1/public', VERSION = 4;
 const clean = (t, n) => String(t ?? '').replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, '').trim().slice(0, n);
 const keys = new Map();
 const keysOf = async code => { if (!keys.has(code)) keys.set(code, await derive(code)); return keys.get(code); };
