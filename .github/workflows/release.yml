@@ -15,6 +15,8 @@ jobs:
       - run: npm ci
       - run: npm run relay
       - run: node --test test/game.test.js
-      - run: npx electron-builder --win nsis --publish always
+      - run: npx electron-builder --win nsis --publish never
+      # One command publishes all three files together. Updates need every one of them.
+      - run: gh release create $env:GITHUB_REF_NAME dist/Convoy-Setup.exe dist/Convoy-Setup.exe.blockmap dist/latest.yml --title "Convoy $env:GITHUB_REF_NAME" --generate-notes --latest
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -1,7 +1,7 @@
 {
   "name": "convoy",
   "productName": "Convoy",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "One-click multiplayer lobbies for BeamNG.drive",
   "author": "Convoy",
   "main": "src/main.js",
