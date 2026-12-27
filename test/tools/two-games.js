@@ -9,6 +9,10 @@ module.exports = async plan => {
   const local = path.join(out, 'pc2'), user = path.join(local, 'BeamNG', 'BeamNG.drive'), taps = [path.join(out, 'a.jsonl'), path.join(out, 'b.jsonl')];
   fs.mkdirSync(path.join(user, 'current/mods/unpacked'), { recursive: true });
   const install = locate().install, extra = process.env.FORCE_RELAY ? { CONVOY_FORCE_RELAY: '1' } : {};
+  // A test copy of the mod that can also run commands, to press the keys a player would press.
+  const testMod = path.join(out, 'mod'); fs.cpSync(path.join(root, 'game/mod'), testMod, { recursive: true });
+  const main = path.join(testMod, 'lua/ge/extensions/convoy.lua'); fs.writeFileSync(main, fs.readFileSync(main, 'utf8').replace(/return M\s*$/, 'function handle.test(m) local f, e = load(m.code) if f then f() else log("E", "convoytest", e) end end\nreturn M\n'));
+  process.env.CONVOY_MOD = testMod;
   const start = (port, env) => { const p = spawn(require('electron'), [root, `--remote-debugging-port=${port}`], { env: { ...process.env, ...env } }); p.stderr.on('data', d => /Error/i.test(d) && !/DevTools|gpu|cache/i.test(d) && console.log(String(d).slice(0, 300))); return p; };
   const apps = [start(9414, { CONVOY_PROFILE: path.join(out, 'p1'), CONVOY_TAP: taps[0] }), start(9415, { CONVOY_PROFILE: path.join(out, 'p2'), CONVOY_TAP: taps[1], CONVOY_NO_GAME: '1', CONVOY_PORT: '25390', ...extra })];
   const A = await cdp(9414), B = await cdp(9415); await A.until('S && S.loaded'); await B.until('S && S.loaded');
@@ -17,7 +21,7 @@ module.exports = async plan => {
   let t = Date.now(); await B.call('join', await A.js('S.prefs.code')); await B.until(`S.joining.phase==='joined'`, 90000); console.log('friend connected after', Date.now() - t, 'ms', await B.js('S.joining.relay ? "through the backup route" : "directly"'));
   // The second game: its own folder, the same mod, and the test driver on another port.
   process.env.LOCALAPPDATA = local; delete require.cache[require.resolve('../../src/game')];
-  require('../../src/game').installMod(path.join(root, 'game/mod'), JSON.parse(fs.readFileSync(path.join(out, 'p2/convoy.json'))).token, 25390, false);
+  require('../../src/game').installMod(testMod, JSON.parse(fs.readFileSync(path.join(out, 'p2/convoy.json'))).token, 25390, false);
   process.env.LOCALAPPDATA = REAL;
   const to = path.join(user, 'current/mods/unpacked/rl_bridge'); fs.cpSync(rlMod, to, { recursive: true });
   for (const f of fs.readdirSync(to, { recursive: true })) if (/\.lua$/.test(f)) { const p = path.join(to, f); fs.writeFileSync(p, fs.readFileSync(p, 'utf8').replace(/25300/g, '25301')); }
@@ -32,7 +36,7 @@ module.exports = async plan => {
     d(a.filter(r => r.own).at(-1), b.filter(r => !r.own).at(-1), 'host '); d(b.filter(r => r.own).at(-1), a.filter(r => !r.own).at(-1), 'friend');
   };
   const link2 = () => B.call('testReport');
-  try { await plan({ A, B, a: rl(25300), b: rl(25301), report, wait }); } catch (e) { console.log('FAILED', e.stack); }
+  try { const said = f => fs.readFileSync(f, 'utf8').split('\n').filter(l => /convoytest|\|E\|.*convoy/.test(l)).map(l => l.slice(0, 300)); await plan({ A, B, out, logA: () => said(path.join(REAL, 'BeamNG/BeamNG.drive/current/beamng.log')), logB: () => said(path.join(user, 'current/beamng.log')), a: rl(25300), b: rl(25301), report, wait }); } catch (e) { console.log('FAILED', e.stack); }
   if (process.env.KEEP) return process.exit();
   await B.call('leave'); await A.call('closeLobby'); game.kill(); apps.forEach(p => p.kill()); setTimeout(() => process.exit(), 800);
 };

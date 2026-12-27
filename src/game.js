@@ -166,6 +166,10 @@ async function fetchMods(list, port, mine, progress, stopped) {
   }
   return ids;
 }
+// A mod from an earlier lobby that is still here.
+function kept(m) {
+  try { return fs.statSync(path.join(locate().user, 'mods', 'convoy_' + path.basename(m.file).replace(/[^\w .()+-]/g, '_'))).size === m.size; } catch { return false; }
+}
 // Removes mods borrowed from lobbies. Only when the game is closed, since it keeps them open.
 function clearBorrowed() {
   const { user } = locate();
@@ -186,4 +190,4 @@ function launch() {
   p.on('error', () => {});
   p.unref();
 }
-module.exports = { locate, library, installMod, fetchMods, clearBorrowed, running, launch };
+module.exports = { locate, library, installMod, fetchMods, kept, clearBorrowed, running, launch };

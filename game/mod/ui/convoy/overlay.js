@@ -48,7 +48,7 @@
   // The same size on every screen.
   const fit = () => { const z = Math.max(.8, innerHeight / 1080); root.style.zoom = z; root.style.width = innerWidth / z + 'px'; root.style.height = innerHeight / z + 'px'; root.style.inset = '0 auto auto 0'; };
   fit(); addEventListener('resize', fit);
-  let names = { list: [] }, mode = {}, menu = {}, open = false, input = null;
+  let names = { list: [] }, mode = {}, menu = {}, open = false, input = null, heard = false;
 
   function add(name, text) {
     const l = el('div', 'line' + (name ? '' : ' note'), name && el('b', '', name), text);
@@ -115,11 +115,13 @@
     if (kind === 'open') { if (d.what === 'chat') return openChat(); open = !open; }
     if (kind === 'names') names = { ...d, list: Array.isArray(d.list) ? d.list : [] };
     if (kind === 'mode') mode = d;
-    if (kind === 'menu') menu = d;
+    if (kind === 'menu') { menu = d; heard = true; }
     if (kind === 'off') { mode = {}; menu = {}; open = false; names = { list: [] }; closeChat(); }
     // The score changes twice a second; do not rebuild an open menu under the mouse for that.
     if (kind === 'mode' && open) return;
     draw();
   };
+  // The game may not be listening yet right after it starts, so ask until it answers.
   send({ t: 'hello' });
+  const asking = setInterval(() => heard ? clearInterval(asking) : send({ t: 'hello' }), 1000);
 })();

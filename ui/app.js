@@ -52,7 +52,7 @@ function settingsDialog() {
     el('span.grow', {}, title, el('small', {}, note)));
   openDialog(
     el('h2', {}, 'Mods and options'),
-    el('p.dim', {}, 'Friends download the mods you tick from your PC when they join. Fewer mods means a faster join.'),
+    el('p.dim', {}, 'Friends can install the mods you tick when they join, straight from your PC. They can also skip them, but then they will not see cars from those mods.'),
     el('div.list', {},
       shareable.length ? shareable.map(m => check(on.has(m.file) || m.file === mapMod, m.name,
         `${m.kind}, ${mb(m.size)}${m.file === mapMod ? ', needed for the map you picked' : ''}`,
@@ -111,7 +111,7 @@ function hostStage() {
   if (!map) return el('section', { id: 'stage' }, photo(null, 'BeamNG.drive was not found', 'You can still join friends once the game is installed'));
   const n = S.mods.filter(m => S.prefs.mods.includes(m.file) || m.file === map.mod).length;
   return el('section', { id: 'stage' },
-    photo(map, map.title, map.mod ? 'Map mod. Friends download it from you when they join.' : ''),
+    photo(map, map.title, map.mod ? 'Map mod. Friends can install it from you when they join.' : ''),
     el('div', { id: 'maps' }, S.maps.map(m => el('button', { 'aria-pressed': String(m === map), title: m.title, onclick: act('set', { map: m.path }) },
       el('i', { style: img(m.image) }), el('span', {}, m.title)))),
     el('div', { id: 'opts' },
@@ -194,18 +194,32 @@ function hostView() {
         el('div.foot', {}, el('button', { disabled: h.phase === 'closing', onclick: act('closeLobby') }, starting ? 'Cancel' : 'Close lobby'))])];
 }
 
+// Which of the lobby's mods to install before joining. Only a map this PC does not have is needed.
+const noThanks = new Set();
+function modChoice(extra, map) {
+  const must = m => m.map && !map, id = m => m.file + m.size, wants = m => must(m) || !noThanks.has(id(m));
+  const get = extra.filter(wants), rest = extra.filter(m => !must(m));
+  const go = skip => act('confirmJoin', skip.map(m => m.n));
+  return [
+    el('h2', {}, 'Install mods first?'),
+    el('p.dim', {}, extra.some(must) ? 'You need the map to join. The other mods are optional, but you will not see cars from mods you skip.' : 'Mods are optional, but you will not see cars from mods you skip.'),
+    el('div.list', {}, extra.map(m => el('label.check', {},
+      el('input', { id: 'mod' + m.n, type: 'checkbox', checked: wants(m), disabled: must(m), onchange: e => { e.target.checked ? noThanks.delete(id(m)) : noThanks.add(id(m)); redraw(); } }),
+      el('span.grow', {}, m.name, el('small', {}, mb(m.size) + (must(m) ? ', the map of this lobby' : '')))))),
+    el('p.dim', {}, "They come from the host's PC and can run code in your game, so only install mods from people you know."),
+    get.length > 0 && el('button.main', { onclick: go(extra.filter(m => !wants(m))) }, `Install ${plural(get.length, 'mod')} and join, ${mb(get.reduce((a, m) => a + m.size, 0))}`),
+    rest.length > 0 && !extra.some(must) && el(get.length ? 'button' : 'button.main', { onclick: go(rest) }, 'Join without mods'),
+    get.length > 0 && el('label.check', {}, el('input', { id: 'keepMods', type: 'checkbox', checked: S.prefs.keepMods, onchange: e => call('set', { keepMods: e.target.checked }) }), el('span.grow', {}, 'Keep these mods after I leave')),
+    el('button.text', { onclick: act('leave') }, 'Back')];
+}
+
 function guestView() {
   const j = S.joining, i = j.info, map = i && mapBy(i.map);
-  const up = j.phase === 'joined', extra = i ? i.mods.filter(m => !S.mods.some(x => x.size === m.size && x.file.toLowerCase().endsWith('\\' + m.file.toLowerCase()))) : [];
-  const total = i ? extra.reduce((a, m) => a + m.size, 0) : 0;
+  const up = j.phase === 'joined', extra = i ? i.mods.filter(m => !m.have) : [];
   let body;
   if (j.phase === 'failed') body = [el('h2', {}, 'Could not join'), el('p.err', {}, j.error), el('button.main', { onclick: act('join', j.code) }, 'Try again'), el('button', { onclick: act('dismiss') }, 'Back')];
   else if (j.phase === 'ended') body = [el('h2', {}, 'The host closed the lobby'), el('button.main', { onclick: act('dismiss') }, 'Back')];
-  else if (j.phase === 'confirm') body = [
-    el('h2', {}, 'This lobby uses mods'),
-    el('p.dim', {}, `${plural(extra.length, 'mod')}, ${mb(total)}, sent from the host's PC. Mods can run code in your game, so only accept them from people you know.`),
-    el('ul', {}, extra.map(m => el('li.row', {}, el('span.grow', {}, m.name), el('span.dim', {}, mb(m.size))))),
-    el('button.main', { onclick: act('confirmJoin') }, 'Download and join'), el('button', { onclick: act('leave') }, 'Back')];
+  else if (j.phase === 'confirm') body = modChoice(extra, map);
   else body = [
     el('div.row', {}, el('h2.grow', {}, j.phase === 'reconnecting' ? 'Reconnecting' : inGame() ? 'You are in' : 'Joining'), up && pingTag(j.ping)),
     steps([['Finding the lobby', !!i], [j.relay ? 'Connecting through the backup route' : 'Connecting straight to the host', up || j.phase === 'mods'],
@@ -220,6 +234,7 @@ function guestView() {
     el('aside', { id: 'side' }, body)];
 }
 
+const redraw = () => { lastKey = ''; render(S); };
 function render(s) {
   S = s;
   const key = JSON.stringify(s);

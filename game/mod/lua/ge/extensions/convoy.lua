@@ -296,8 +296,29 @@ local function shareAll()
   end
 end
 local overlay
+-- A map puts every player on the same spot. Each friend gets a place of their own, in rows of
+-- three behind the host, before anyone's car appears.
+local arriving, fresh = nil, false
+local function park()
+  local veh = getPlayerVehicle(0)
+  if lobby.pid == 0 then return true end
+  if not veh then return false end
+  local p, f = veh:getPosition(), vec3(veh:getDirectionVector())
+  local taken = fresh
+  for _, o in pairs(others) do
+    local at = o.spec and o.spec.pose
+    if type(at) == "table" and at[3] and vec3(at[1], at[2], at[3]):distance(p) < 6 then taken = true end
+  end
+  if not taken then return true end
+  f.z = 0
+  f:normalize()
+  local side, row = ({ [0] = 0, 1, -1 })[lobby.pid % 3], math.floor(lobby.pid / 3)
+  local to = p + vec3(f.y, -f.x, 0) * (side * 4) - f * (row * 8)
+  spawn.safeTeleport(veh, to, quatFromDir(f, vec3(0, 0, 1)), nil, nil, false, nil, true)
+  return true
+end
 local function enter()
-  ready = true
+  arriving, ready = nil, true
   if gameplay_traffic then
     if lobby.pid == 0 and lobby.traffic > 0 then gameplay_traffic.setupTraffic(lobby.traffic, { activeAmount = lobby.traffic, simpleVehs = true })
     else gameplay_traffic.deleteVehicles() end
@@ -323,8 +344,8 @@ function handle.session(m)
     lobby = nil
     return
   end
-  if sameMap(getMissionFilename(), m.map) and worldReadyState == 2 then enter()
-  else freeroam_freeroam.startFreeroam(m.map) end
+  if sameMap(getMissionFilename(), m.map) and worldReadyState == 2 then arriving, fresh = clock, false
+  else arriving, fresh = nil, true freeroam_freeroam.startFreeroam(m.map) end
 end
 function handle.finish() M.leave() end
 function handle.names(m)
@@ -555,7 +576,7 @@ function M.leave()
     local veh = getObjectByID(vid)
     if veh then veh:queueLuaCommand("if convoyCar then convoyCar.stop() end") end
   end
-  lobby, ready, mine, soon = nil, false, {}, {}
+  lobby, ready, arriving, mine, soon = nil, false, nil, {}, {}
 end
 
 -- ---------------------------------------------------------------- game events
@@ -598,11 +619,11 @@ function M.onVehicleSwitched(_, vid)
 end
 function M.onWorldReadyState(state)
   if state == 2 and lobby and not ready then
-    if sameMap(getMissionFilename(), lobby.map) then enter() end
+    if sameMap(getMissionFilename(), lobby.map) then arriving, fresh = clock, true end
   end
 end
 function M.onClientEndMission()
-  mine, soon, owner = {}, {}, {}
+  mine, soon, owner, arriving = {}, {}, {}, nil
   for _, o in pairs(others) do o.vid = nil end
   if ready then
     ready = false
@@ -617,6 +638,7 @@ function M.onUpdate(dt)
   clock = clock + (dt or 0)
   pump()
   if clock > overlayAt then overlayAt = clock + 3 if lobby then keepOverlay() end end
+  if lobby and arriving and (park() or clock > arriving + 4) then enter() end
   if not lobby or not ready then return end
   for vid, at in pairs(shallowcopy(soon)) do if clock >= at then soon[vid] = nil announce(vid) end end
   if clock > slowAt then

@@ -294,7 +294,7 @@ class HostLobby extends EventEmitter {
   info() {
     const s = this.settings;
     return { name: s.name, map: s.map, mapTitle: s.mapTitle, max: s.maxPlayers, players: this.players.size,
-      mods: s.mods.map((m, n) => ({ n, name: m.name, file: m.fileName, size: m.size })) };
+      mods: s.mods.map((m, n) => ({ n, name: m.name, file: m.fileName, size: m.size, map: !!s.mapMod && m.file === s.mapMod })) };
   }
   list() { return [...this.players.values()].map(p => ({ pid: p.pid, name: p.name, ready: p.ready, cars: this.world.count(p.pid), ping: p.peer ? p.peer.ping : null, relay: !!p.peer?.relay })); }
 

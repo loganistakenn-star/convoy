@@ -13,7 +13,7 @@ const log = require('./log');
 
 const STUN = ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478'];
 const CHUNK = 8 * 1024;
-const HIGH = 256 * 1024, LOW = 64 * 1024;    // slow a download down past this much queued data
+const HIGH = 128 * 1024, LOW = 32 * 1024;    // slow a download down past this much queued data
 const UDP_BACKLOG = 96 * 1024;               // drop stale movement data instead of building lag
 const MAX_STREAMS = 16;
 const VERSION = 3;
@@ -54,33 +54,24 @@ function settle(owner, state, gone) {
 }
 
 // Keeps downloads from filling up the internet connection, which would make every car lag.
-// While files flow, the ping is measured often: when it climbs, files go slower.
+// Downloads speed up while the ping is calm, slow down when it climbs, and pause when it is bad.
 class Pace {
-  constructor() { this.rate = 400e3; this.next = 0; this.best = Infinity; this.users = 0; }
+  constructor() { this.rate = 150e3; this.top = Infinity; this.next = 0; this.held = 0; }
   // How long to wait before the next piece may leave.
-  wait() { return this.next - performance.now(); }
+  wait() { return this.held ? 50 : this.next - performance.now(); }
   spend(n) { this.next = Math.max(this.next, performance.now() - 20) + n / this.rate * 1000; }
-  start(p) {
-    if (this.users++) return;
-    this.asked = 0;
-    this.timer = setInterval(() => {
-      if (this.asked && performance.now() - this.asked > 600) { this.asked = 0; this.slower(); }
-      if (!this.asked) this.asked = performance.now();
-      ask(p.udp);
-    }, 200);
-  }
-  stop() { if (!--this.users) clearInterval(this.timer); }
-  slower() { this.rate = Math.max(40e3, this.rate * 0.7); }
-  heard(ms) {
-    this.best = Math.min(this.best, ms);
-    this.asked = 0;
-    if (!this.users) return;
-    if (ms > this.best + 35) this.slower(); else this.rate = Math.min(60e6, this.rate * 1.1);
+  // Called five times a second with how many ms the ping is above its best.
+  tune(over) {
+    if (this.held && (over < 50 || ++this.held > 25)) this.held = 0;
+    if (this.held) return;
+    if (over > 120) { this.top = this.rate * 0.7; this.rate = Math.max(40e3, this.rate * 0.5); this.held = 1; }
+    else if (over > 35) { this.top = this.rate; this.rate = Math.max(40e3, this.rate * 0.8); }
+    else this.rate = Math.min(60e6, this.rate * (this.rate < this.top * 0.8 ? 1.1 : 1.015));
   }
 }
 
 // Joins a TCP socket and a data channel together.
-function pipeTcp(sock, dc, pace) {
+function pipeTcp(sock, dc, paces = []) {
   sock.setNoDelay(true);
   let closed = false, timer = null, queued = 0;
   const queue = [];
@@ -97,12 +88,12 @@ function pipeTcp(sock, dc, pace) {
       if (!dc.isOpen()) return;
       while (queue.length) {
         if (dc.bufferedAmount() > HIGH) return; // carries on when the channel has drained
-        const ms = pace ? pace.wait() : 0;
+        const ms = Math.max(0, ...paces.map(p => p.wait()));
         if (ms > 1) { timer = setTimeout(() => { timer = null; pump(); }, ms); return; }
         const b = queue.shift();
         queued -= b.length;
         dc.sendMessageBinary(b);
-        if (pace) pace.spend(b.length);
+        for (const p of paces) p.spend(b.length);
         if (queued < LOW) sock.resume();
       }
     } catch { end(); }
@@ -137,6 +128,7 @@ class Host extends EventEmitter {
     super();
     Object.assign(this, { filePort, udpPort, getInfo, maxPeers });
     this.peers = new Map();
+    this.pace = new Pace(); // all downloads together; each friend also has one of their own
     this.mapping = null; // filled in when the router opened a port
   }
 
@@ -221,16 +213,38 @@ class Host extends EventEmitter {
         b = Buffer.from(b);
         const ms = answer(dc, b);
         if (ms === null) this.onMove && this.onMove(p, b);
-        else if (ms >= 0) { p.ping = ms; p.pace.heard(ms); this.emit('peers'); }
+        else if (ms >= 0) { p.ping = ms; p.heard = performance.now(); p.best = Math.min(p.best ?? ms, ms); this.emit('peers'); }
       });
     } else if (label === 'tcp' && p.streams < MAX_STREAMS) {
       p.streams++;
       const sock = net.connect(this.filePort, '127.0.0.1');
-      const end = pipeTcp(sock, dc, p.pace);
+      const end = pipeTcp(sock, dc, [this.pace, p.pace]);
       p.ends.add(end);
-      p.pace.start(p);
-      sock.once('close', () => { p.streams--; p.ends.delete(end); p.pace.stop(); });
+      this._watch();
+      sock.once('close', () => { p.streams--; p.ends.delete(end); });
     } else dc.close();
+  }
+
+  // While files flow, the ping of everyone in the lobby decides how fast they may go.
+  _watch() {
+    if (this.watcher) return;
+    for (const p of this.peers.values()) p.heard = null;
+    this.watcher = setInterval(() => {
+      const all = [...this.peers.values()].filter(p => p.udp), overs = [];
+      if (!all.some(p => p.streams)) { clearInterval(this.watcher); this.watcher = null; return; }
+      const now = performance.now();
+      for (const p of all) {
+        ask(p.udp);
+        p.heard ??= now;
+        if (p.ping === null) continue;
+        p.best += 0.5; // a route can really become longer
+        const over = Math.max(p.ping - p.best, now - p.heard - 300 - p.best);
+        p.pace.tune(over);
+        overs.push(over);
+      }
+      // A full connection slows everyone, so one friend with bad internet does not count.
+      if (overs.length) this.pace.tune(overs.sort((a, b) => a - b)[overs.length - 1 >> 1]);
+    }, 200);
   }
 
   _drop(p) {
@@ -250,6 +264,7 @@ class Host extends EventEmitter {
 
   close() {
     clearInterval(this.pinger);
+    clearInterval(this.watcher);
     this.broadcast({ t: 'bye' });
     this.signal && this.signal.close();
     this.relay && this.relay.stop();

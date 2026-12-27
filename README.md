@@ -26,7 +26,9 @@ Games: race, tag, cops and robbers, demolition derby, hide and seek.
 
 - Friends connect straight to the host's PC. If a network does not allow that, Convoy uses a free Cloudflare tunnel as a backup. It is encrypted, and a little slower.
 - The host's address is visible to the friends who join. Keep lobbies private unless you are fine with strangers connecting.
-- Mods can run code. Only accept mods from people you know.
+- Mods are optional. Friends pick which of the host's mods to install before they join, or skip them. They will not see cars from mods they skip, and they do need the map.
+- Mods can run code. Only install mods from people you know.
+- Mod downloads slow down by themselves when the ping climbs, so they do not make the cars lag.
 - Something wrong? Press **Copy problem report** in Convoy. It has no names, codes or addresses in it.
 
 ## How it works

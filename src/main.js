@@ -31,7 +31,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 const prefsFile = path.join(DATA, 'convoy.json');
 const prefs = {
   playerName: '', lobbyName: 'My lobby', map: '/levels/west_coast_usa/info.json', maxPlayers: 6, maxCars: 2, traffic: 0, public: false,
-  mods: [], code: codes.generate(), recents: [], router: true, token: crypto.randomBytes(16).toString('hex'),
+  mods: [], code: codes.generate(), recents: [], router: true, keepMods: true, token: crypto.randomBytes(16).toString('hex'),
 };
 try { Object.assign(prefs, JSON.parse(fs.readFileSync(prefsFile, 'utf8'))); } catch {}
 const save = () => {
@@ -89,7 +89,7 @@ async function tick() {
       play.seen = 0;
       if (play.was) note = 'closed';
       else if (!play.launched) {
-        game.installMod(path.join(GAME_FILES, 'mod'), prefs.token, GAME_PORT, false, wantMods);
+        game.installMod(process.env.CONVOY_TAP && process.env.CONVOY_MOD || path.join(GAME_FILES, 'mod'), prefs.token, GAME_PORT, false, wantMods);
         game.launch();
         play.launched = Date.now();
       } else if (Date.now() - play.launched > 40000) note = 'closed';
@@ -107,7 +107,7 @@ link.on('up', () => { tick(); push(); });
 link.on('down', () => { tick(); push(); });
 async function leaveGame() {
   play.want = false; play.note = '';
-  if (!NO_GAME && !(await game.running())) game.clearBorrowed();
+  if (!NO_GAME && !prefs.keepMods && !(await game.running())) game.clearBorrowed();
 }
 
 // ---------- hosting
@@ -119,7 +119,7 @@ function settings() {
   const files = new Set(prefs.mods);
   if (map.mod) files.add(map.mod);
   return {
-    name: prefs.lobbyName, map: map.path, mapTitle: map.title, maxPlayers: prefs.maxPlayers, maxCars: prefs.maxCars, traffic: prefs.traffic, maps: library.maps,
+    name: prefs.lobbyName, map: map.path, mapTitle: map.title, maxPlayers: prefs.maxPlayers, maxCars: prefs.maxCars, traffic: prefs.traffic, mapMod: map.mod, maps: library.maps,
     mods: library.mods.filter(m => files.has(m.file)).map(m => ({ ...m, fileName: path.basename(m.file) })),
   };
 }
@@ -203,7 +203,7 @@ function changeMap() {
 
 // ---------- joining
 let guest = null, party = null, joinRun = 0;
-let agreed = new Set(); // mods this player said yes to
+let asked = new Set(), skipped = new Set(); // mods this player has answered about, and the ones they do not want
 const WHY = {
   offline: 'No internet connection, or your network blocks the meeting point.',
   closed: 'Nobody has that lobby open right now. Check the code, or ask your friend to open it.',
@@ -218,10 +218,11 @@ const text = (v, n) => String(v ?? '').replace(/[\u0000-\u001f]/g, '').slice(0, 
 const cleanInfo = i => ({
   name: text(i?.name, 60) || 'Lobby', map: text(i?.map, 120), mapTitle: text(i?.mapTitle, 60),
   max: Number(i?.max) || 0, players: Number(i?.players) || 0,
-  mods: (Array.isArray(i?.mods) ? i.mods : []).slice(0, 100).map((m, n) => ({ n, name: text(m?.name, 80), file: text(m?.file, 120), size: Math.max(0, Number(m?.size) || 0) })),
+  mods: (Array.isArray(i?.mods) ? i.mods : []).slice(0, 100).map((m, n) => ({ n, name: text(m?.name, 80), file: text(m?.file, 120), size: Math.max(0, Number(m?.size) || 0), map: m?.map === true })).map(m => ({ ...m, have: have(m) })),
 });
 const own = m => library.mods.some(x => path.basename(x.file).toLowerCase() === m.file.toLowerCase() && x.size === m.size);
-const needed = info => info.mods.filter(m => !own(m) && !agreed.has(m.file + m.size));
+const have = m => own(m) || game.kept(m);
+const needed = info => info.mods.filter(m => !m.have && !asked.has(m.file + m.size));
 
 async function join(raw) {
   const code = codes.normalize(raw);
@@ -229,7 +230,7 @@ async function join(raw) {
   if (hosting) await closeLobby();
   if (joining) await leave();
   const me = ++joinRun;
-  agreed = new Set();
+  asked = new Set(); skipped = new Set();
   joining = { phase: 'looking', code, info: null, ping: null, error: '' };
   push();
   await connect(me, 1);
@@ -272,7 +273,7 @@ async function connect(me, tries) {
       p.on('nomap', () => failJoin(me, new Error('Your game does not have this map, and the host did not share it.')));
       p.on('session', s => {
         joining.info = cleanInfo(s.info);
-        // Mods come from the host's PC, so the friend gets to say yes first.
+        // Mods are optional: the friend picks which ones to install, if any.
         if (needed(joining.info).length) { joining.phase = 'confirm'; push(); } else settle(me);
       });
       prefs.recents = [{ code: joining.code, name: info.name }, ...prefs.recents.filter(r => r.code !== joining.code)].slice(0, 20);
@@ -288,14 +289,18 @@ async function connect(me, tries) {
   }
 }
 // The lobby's mods, then the game.
-async function settle(me = joinRun) {
+async function settle(me = joinRun, skip) {
   const p = party, round = p?.session;
   if (!p) return;
   const stale = () => me !== joinRun || party !== p || p.session !== round;
-  const list = joining.info.mods;
-  for (const m of list) agreed.add(m.file + m.size);
+  for (const m of joining.info.mods) {
+    const id = m.file + m.size;
+    if (skip && !m.have) skip.includes(m.n) ? skipped.add(id) : skipped.delete(id);
+    asked.add(id);
+  }
+  const list = joining.info.mods.filter(m => m.have || !skipped.has(m.file + m.size));
   try {
-    joining.phase = list.some(m => !own(m)) ? 'mods' : 'joined';
+    joining.phase = list.some(m => !m.have) ? 'mods' : 'joined';
     joining.progress = 0; push();
     const ids = NO_GAME && !process.env.CONVOY_FETCH ? [] : await game.fetchMods(list, guest.port, library.mods, v => { joining.progress = v; push(); }, stale);
     if (stale()) return;
@@ -326,16 +331,19 @@ const calls = {
     if ('traffic' in p) prefs.traffic = clamp(p.traffic, 0, 12);
     if ('public' in p) prefs.public = !!p.public;
     if ('router' in p) prefs.router = !!p.router;
+    if ('keepMods' in p) prefs.keepMods = !!p.keepMods;
     if (Array.isArray(p.mods)) prefs.mods = p.mods.filter(f => library.mods.some(m => m.file === f));
     save(); push();
   },
   newCode() { if (!hosting) { prefs.code = codes.generate(); save(); push(); } },
   openLobby, closeLobby, changeMap, leave, join,
-  confirmJoin: () => { if (joining && joining.phase === 'confirm') return settle(); },
+  // skip: numbers of the mods this player does not want
+  confirmJoin(skip) { if (joining && joining.phase === 'confirm') return settle(joinRun, Array.isArray(skip) ? skip.map(Number) : []); },
   dismiss() { if (hosting?.phase === 'failed') hosting = null; if (['failed', 'ended'].includes(joining?.phase)) { joinRun++; joining = null; } push(); },
   enterAgain() { if (lobby || party) enterGame(wantMods); },
   kick(pid) { if (lobby) lobby.kick(Number(pid)); },
   testDo(m) { if (process.env.CONVOY_TAP && lobby) lobby._do(m); },
+  testLua(code) { if (process.env.CONVOY_TAP) link.send({ t: 'test', code }); }, // only the test copy of the game mod listens to this
   testReport() { if (process.env.CONVOY_TAP) link.send({ t: 'report' }); },
   copyInvite() { clipboard.writeText(`Join my BeamNG lobby: ${SITE}#${prefs.code}`); },
   async checkConnection() {
@@ -370,7 +378,7 @@ app.whenReady().then(async () => {
     dialog.showErrorBox('Convoy', 'Another program is using the port Convoy needs to talk to the game. Close it and open Convoy again.');
     return app.exit(1);
   }
-  if (!NO_GAME) game.running().then(r => { if (!r) game.clearBorrowed(); });
+  if (!NO_GAME && !prefs.keepMods) game.running().then(r => { if (!r) game.clearBorrowed(); });
   win = new BrowserWindow({
     width: 1120, height: 720, minWidth: 920, minHeight: 620, show: false, backgroundColor: '#15181a', title: 'Convoy',
     icon: path.join(__dirname, '..', 'ui', 'icon.png'),
