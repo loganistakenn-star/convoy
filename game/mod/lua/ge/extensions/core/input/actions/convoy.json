@@ -1,4 +1,6 @@
 {
-"convoyMenu" :{"cat":"menu", "order": 900, "ctx": "tlua", "onDown": "if convoy then convoy.menu() end", "title": "Convoy menu", "desc": "Opens the lobby menu: players, watching and maps" },
-"convoyChat" :{"cat":"menu", "order": 901, "ctx": "tlua", "onDown": "if convoy then convoy.chat() end", "title": "Convoy chat", "desc": "Writes a message to everyone in the lobby" }
+"convoyMenu" :{"cat":"menu", "order": 900, "ctx": "tlua", "onDown": "if convoy then convoy.menu() end", "title": "Online", "desc": "Opens the Online tab: players, chat and maps" },
+"convoyChat" :{"cat":"menu", "order": 901, "ctx": "tlua", "onDown": "if convoy then convoy.chat() end", "title": "Online chat", "desc": "Writes a message to everyone in the lobby" },
+"convoyMark" :{"cat":"gameplay", "order": 902, "ctx": "tlua", "onDown": "if convoy then convoy.mark() end", "title": "Mark a place for friends", "desc": "Marks the place you are looking at, or your destination on the big map, for everyone in the lobby" },
+"convoyReplay" :{"cat":"gameplay", "order": 903, "ctx": "tlua", "onDown": "if convoy then convoy.replay() end", "title": "Watch the last crash", "desc": "Shows the last crash again in slow motion and offers it to everyone in the lobby. Press again to stop" }
 }

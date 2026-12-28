@@ -15,7 +15,7 @@ typedef struct {
   int16_t d[3], u[3];         // which way it points
   int16_t v[3], w[3], a[3];   // how fast it moves and spins, and how that speed is changing
   int8_t steer, throttle, brake, pbrake;
-  int8_t gear; uint8_t lights, ignition, pad;
+  int8_t gear; uint8_t lights, ignition, turn;   // turn: which swap this car's owner dates from
   double arrived;             // added by the app on this PC
 } convoy_move_t;
 #pragma pack(pop)
@@ -36,6 +36,7 @@ local FREE, EASE = 0.2, 0.4            -- after an impact: seconds let go, then 
 local MAX_AHEAD = 0.4                  -- never guess further ahead than this many seconds
 
 local mode, udp, pid, slot, port
+local swap = nil                        -- set after two players traded cars, so late packets about the old car are ignored
 local jitter = 0                        -- how uneven the packets arrive, in seconds
 local loose = 1                         -- 1 = follow the owner, 0 = free to be knocked about
 local seq, sendTimer = 0, 0
@@ -114,6 +115,23 @@ function M.hit(id, x, y, z)
   if f then settle(dv, f.dv) else waiting[#waiting + 1] = { id = id, dv = dv, t = lifeTime } end
 end
 
+-- A sudden change of speed that also bent something: worth watching again.
+local calmV, joltAt, joltHard, harm, harmWas = nil, -9, nil, 0, 0
+local function jolts(dt)
+  local now = beamstate.damage or 0
+  if not calmV then calmV, harm, harmWas = vec3(nowVel), now, now return end
+  local d = calmV:distance(nowVel)
+  calmV:setAdd((nowVel - calmV) * min(1, dt / 0.1))
+  if joltHard then
+    joltHard = max(joltHard, d)
+    if lifeTime - joltAt > 0.4 then
+      if now - harmWas > 150 then tell("onCrash", { hard = joltHard, ago = lifeTime - joltAt }) end
+      joltHard = nil
+    end
+  elseif d > 5 and lifeTime - joltAt > 2 then joltHard, joltAt = d, lifeTime
+  else harmWas = harm + (harmWas - harm) * 0.5 harm = now end
+end
+
 local function crashes(dt)
   lifeTime = lifeTime + dt
   sinceTouch = sinceTouch + dt
@@ -146,6 +164,7 @@ local function crashes(dt)
     nudge = nudge * (1 - part)
     nudgeLeft = max(0, nudgeLeft - dt)
   end
+  jolts(dt)
   lastVel:set(nowVel)
   -- At the moment of impact a copy is let go so it reacts like a real car. Then it returns, even if
   -- the cars are still pressed together: each side then gives way until both screens agree.
@@ -320,9 +339,9 @@ local function lights(bits)
   seenLights = bits
   local on = function(n) return bit.band(bits, n) ~= 0 end
   electrics.setLightsState(on(2) and 2 or on(1) and 1 or 0)
-  if on(4) and on(8) then electrics.set_warn_signal(1)
+  if on(4) and on(8) then electrics.set_warn_signal(true)
   else
-    electrics.set_warn_signal(0)
+    electrics.set_warn_signal(false)   -- not 0: in Lua that counts as on
     electrics.set_left_signal(on(4), false)
     electrics.set_right_signal(on(8), false)
   end
@@ -351,7 +370,7 @@ local function receive()
     if #data == HEARD then
       local m = spare
       ffi.copy(m, data, HEARD)
-      local ok = m.kind == KIND_MOVE and m.pid == pid and m.slot == slot and good(m.t, 1e12) and good(m.arrived, 1e12)
+      local ok = m.kind == KIND_MOVE and m.pid == pid and m.slot == slot and (not swap or m.turn == swap) and good(m.t, 1e12) and good(m.arrived, 1e12)
       for i = 0, 2 do ok = ok and good(m.p[i], 1e5) end
       ok = ok and m.ignition <= 3
       -- Late packets are ignored. A big jump backwards means the owner's car was reloaded.
@@ -495,6 +514,7 @@ local function send()
   if still and restTimer < REST_PERIOD then return end
   lastLook, restTimer = look, 0
   seq = seq + 1
+  out.turn = swap or 0
   out.kind, out.pid, out.slot, out.seq, out.t = KIND_MOVE, pid, slot, seq, socket.gettime()
   out.p[0], out.p[1], out.p[2] = obj:getPositionXYZ()
   udp:send(ffi.string(out, SIZE))
@@ -534,8 +554,10 @@ end
 
 local function close() if udp then udp:close() udp = nil end end
 
-function M.start(newMode, appPort, newPid, newSlot)
+function M.start(newMode, appPort, newPid, newSlot, newSwap)
   close()
+  local traded = mode and newMode ~= mode
+  swap = newSwap and newSwap % 256
   udp = socket.udp()
   udp:settimeout(0)
   udp:setpeername("127.0.0.1", appPort)
@@ -549,7 +571,16 @@ function M.start(newMode, appPort, newPid, newSlot)
   for _, n in pairs(v.data.nodes) do nodes[#nodes + 1] = n.cid end
   forgetDamage()
   touching, felt, waiting, partState = {}, {}, {}, {}
-  if mode == "mine" then passLeft = #beams
+  seenGear, seenIgnition, seenLights, seenHorn = nil, nil, nil, nil
+  wantParts = nil
+  calmV, joltAt = nil, lifeTime
+  if mode == "mine" then
+    passLeft = #beams
+    if traded then   -- it was a friend's: let go of the pedals and use this player's own gearbox setting
+      for _, n in ipairs({ "steering", "throttle", "brake", "parkingbrake" }) do input.event(n, 0, "FILTER_AI", nil, nil, nil, "ai") end
+      local c = controller.mainController
+      if c and c.setGearboxMode then pcall(c.setGearboxMode, settings.getValue("defaultGearboxBehavior") or "arcade") end
+    end
   else
     if ai then ai.setMode("disabled") end
     local c = controller.mainController
@@ -561,6 +592,7 @@ function M.lag(ms) oneWay = max(0, min(0.25, (tonumber(ms) or 0) / 1000)) end
 function M.onReset()
   forgetDamage()
   heal = 0
+  calmV, joltAt, joltHard = nil, lifeTime, nil
   touching, felt, waiting, partState, nudgeLeft = {}, {}, {}, {}, 0
   seenIgnition, seenLights, seenHorn = nil, nil, nil
 end

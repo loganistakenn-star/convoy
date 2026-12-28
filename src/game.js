@@ -119,7 +119,15 @@ function installMod(source, token, port, running, wanted = [], ui = path.join(__
     fs.mkdirSync(path.dirname(f), { recursive: true });
     fs.writeFileSync(f, data);
   };
-  for (const rel of walk(source)) put(rel, Buffer.from(fs.readFileSync(path.join(source, rel), 'utf8').replace('@TOKEN@', token).replace('@PORT@', port)));
+  // The game keeps a built copy of each shader under its file name and does not notice when the file changes, which leaves
+  // the screen black. So the name carries a stamp of what is inside.
+  const files = walk(source), hash = require('crypto').createHash('md5');
+  for (const rel of files) if (/\.hlsl$/.test(rel)) hash.update(fs.readFileSync(path.join(source, rel)));
+  const stamp = hash.digest('hex').slice(0, 8);
+  for (const rel of files) {
+    const data = fs.readFileSync(path.join(source, rel));
+    put(rel.replace(/\.cs\.hlsl$/, '-' + stamp + '.cs.hlsl'), /\.(png|jpg|ogg)$/.test(rel) ? data : Buffer.from(data.toString('utf8').replace('@TOKEN@', token).replace('@PORT@', port).replaceAll('@SHADERS@', stamp)));
+  }
   for (const rel of walk(ui)) put(path.join('ui/convoy/app', rel), fs.readFileSync(path.join(ui, rel)));
   if (running) return;
   // Anything left from an older version goes, except the map pictures.

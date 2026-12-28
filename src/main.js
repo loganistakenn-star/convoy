@@ -15,6 +15,7 @@ const game = require('./game');
 const { Host, Guest } = require('./tunnel');
 const { Link } = require('./link');
 const { HostLobby, GuestLobby } = require('./lobby');
+const chase = require('./chase');
 const { Finder } = require('./find');
 const { check } = require('./check');
 const updates = require('./update');
@@ -31,8 +32,8 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 const prefsFile = path.join(DATA, 'convoy.json');
 const prefs = {
   playerName: '', lobbyName: 'My lobby', map: '/levels/west_coast_usa/info.json', maxPlayers: 6, maxCars: 2, traffic: 0, public: false,
-  mods: [], code: codes.generate(), recents: [], router: true, keepMods: true, background: false, gameScreen: true,
-  tags: { on: true, size: 1, far: 400 }, look: { text: 1, calm: false, contrast: false }, size: null, token: crypto.randomBytes(16).toString('hex'),
+  mods: [], code: codes.generate(), recents: [], router: true, keepMods: true, background: false, tellMe: true,
+  chase: { ...chase.DEFAULTS }, tags: { on: true, size: 1, far: 400, style: 2 }, look: { text: 1, calm: false, contrast: false }, size: null, token: crypto.randomBytes(16).toString('hex'),
 };
 try { Object.assign(prefs, JSON.parse(fs.readFileSync(prefsFile, 'utf8'))); } catch {}
 const save = () => {
@@ -57,14 +58,27 @@ const push = () => { pushTimer ??= setTimeout(() => {
   const v = view(), text = JSON.stringify(v);
   if (win && !win.isDestroyed() && win.isVisible() && text !== push.saw) { push.saw = text; win.webContents.send('state', v); }
   if (!link.up) gameSaw = '';
-  else if (gameLooking && text !== gameSaw) { gameSaw = text; link.show('state', v); }
-  else if (!gameLooking) greet();
+  else if (gameLooking) { if (text !== gameSaw) { gameSaw = text; link.show('state', v); } }
+  else greet();
 }, 80); };
-// The little Convoy strip on the game's main menu.
+// What the Online tile on the game's main menu shows.
 let greeted = '';
 function greet() {
-  const open = prefs.recents.filter(r => finder.friends.get(r.code)).length, d = { friends: open, lobbies: finder.lobbies.size, inside: !!(hosting || joining), tags: prefs.tags, auto: prefs.gameScreen };
+  const open = prefs.recents.filter(r => finder.friends.get(r.code)).length, d = { friends: open, lobbies: finder.lobbies.size, inside: !!(hosting || joining), tags: prefs.tags };
   if (JSON.stringify(d) !== greeted) { greeted = JSON.stringify(d); link.show('hello', d); link.send({ t: 'prefs', tags: prefs.tags }); }
+}
+// A friend opened a lobby while you are driving on your own: the game shows it, with a button to join.
+const told = new Set();
+function tellFriends() {
+  for (const code of told) if (!finder.friends.has(code)) told.delete(code);
+  if (!prefs.tellMe || !link.up || hosting || joining) return;
+  for (const r of prefs.recents) {
+    const f = finder.friends.get(r.code);
+    if (!f || told.has(r.code)) continue;
+    told.add(r.code);
+    if (f.max && f.players >= f.max) continue;
+    link.send({ t: 'invite', code: r.code, name: f.by || text(r.name, 40), map: f.map, players: f.players, max: f.max });
+  }
 }
 const said = [];                          // the lobby's chat, newest last
 const hear = m => { said.push({ n: (said.at(-1)?.n || 0) + 1, name: m.name || '', pid: m.pid ?? null, text: m.text }); if (said.length > 120) said.shift(); push(); };
@@ -77,6 +91,7 @@ function view() {
     lobbies: [...finder.lobbies.values()].filter(l => l.code !== prefs.code).sort((a, b) => b.players - a.players).slice(0, 40).map(({ at, ...l }) => l), ...library, found: !!game.locate().install,
     hosting: hosting && { ...hosting, players: lobby ? lobby.list() : [] },
     joining: joining && { ...joining, players: party ? party.names : [], me: party?.session?.pid },
+    chase: lobby ? lobby.chase.view() : party?.chase ? (({ t, left, poses, ...c }) => c)(party.chase) : null,
     said: hosting || joining ? said : [],
     play: { running: play.running, up: link.up, note: play.note, error: play.error, ready: lobby ? lobby.players.get(0).ready : !!party?.ready },
   };
@@ -158,7 +173,7 @@ async function openLobby() {
   hosting = { phase: 'starting', code: prefs.code, error: '', online: false, router: null };
   push();
   try {
-    lobby = new HostLobby({ link, name: prefs.playerName, settings: settings() });
+    lobby = new HostLobby({ link, name: prefs.playerName, settings: settings(), chase: prefs.chase });
     said.length = 0;
     lobby.on('change', () => { push(); announce(); });
     lobby.on('said', hear);
@@ -354,10 +369,10 @@ const calls = {
     if ('public' in p) prefs.public = !!p.public;
     if ('router' in p) prefs.router = !!p.router;
     if ('keepMods' in p) prefs.keepMods = !!p.keepMods;
-    if ('gameScreen' in p) prefs.gameScreen = !!p.gameScreen;
+    if ('tellMe' in p) prefs.tellMe = !!p.tellMe;
     if ('background' in p) { prefs.background = !!p.background; background(); }
     const near = (v, list, d) => list.includes(Number(v)) ? Number(v) : d;
-    if (p.tags) prefs.tags = { on: p.tags.on !== false, size: near(p.tags.size, [.75, 1, 1.35, 1.7], 1), far: near(p.tags.far, [100, 400, 1500], 400) };
+    if (p.tags) prefs.tags = { on: p.tags.on !== false, size: near(p.tags.size, [.75, 1, 1.35, 1.7], 1), far: near(p.tags.far, [100, 400, 1500], 400), style: near(p.tags.style, [1, 2, 3], 2) };
     if (p.look) prefs.look = { text: near(p.look.text, [.9, 1, 1.15, 1.3, 1.5], 1), calm: !!p.look.calm, contrast: !!p.look.contrast };
     if (Array.isArray(p.mods)) prefs.mods = p.mods.filter(f => library.mods.some(m => m.file === f));
     save(); push();
@@ -368,6 +383,16 @@ const calls = {
   confirmJoin(skip) { if (joining && joining.phase === 'confirm') return settle(joinRun, Array.isArray(skip) ? skip.map(Number) : []); },
   dismiss() { if (hosting?.phase === 'failed') hosting = null; if (['failed', 'ended'].includes(joining?.phase)) { joinRun++; joining = null; } push(); },
   say(t) { t = text(t, 200).trim(); if (t) (lobby || party)?.chat(t); },
+  // Cops and runners. Friends only pick their own side; the rest is up to the host.
+  chase(a) {
+    if (!lobby) { if (a?.do === 'side') party?.side(a.side); return; }
+    const c = lobby.chase;
+    if (a?.do === 'side') c.side(a.pid === undefined ? 0 : Number(a.pid), a.side);
+    else if (a?.do === 'start') c.start();
+    else if (a?.do === 'stop') c.stop();
+    else if (a?.do === 'shuffle') c.shuffle();
+    else if (a?.do === 'set') { c.set(a.to); prefs.chase = c.opts; save(); }
+  },
   startGame() { if (!hosting && !joining && !link.up) { return game.running().then(r => { if (r) throw new Error('BeamNG is already open.'); installMod(false); game.launch(); }); } },
   enterAgain() { if (lobby || party) enterGame(wantMods); },
   kick(pid) { if (lobby) lobby.kick(Number(pid)); },
@@ -418,8 +443,8 @@ app.whenReady().then(async () => {
   if (!NO_GAME && !prefs.keepMods) game.running().then(r => { if (!r) game.clearBorrowed(); });
   const area = screen.getPrimaryDisplay().workAreaSize, z = prefs.size;
   win = new BrowserWindow({
-    width: Math.min(z?.width || 1440, area.width), height: Math.min(z?.height || 900, area.height), minWidth: 960, minHeight: 620, show: false, backgroundColor: '#121517', title: 'Convoy',
-    icon: ICON, titleBarStyle: 'hidden', titleBarOverlay: { color: '#00000000', symbolColor: '#f1f2ee', height: 44 },
+    width: Math.min(z?.width || 1440, area.width), height: Math.min(z?.height || 900, area.height), minWidth: 960, minHeight: 620, show: false, backgroundColor: '#0f0f0f', title: 'Convoy',
+    icon: ICON, titleBarStyle: 'hidden', titleBarOverlay: { color: '#00000000', symbolColor: '#ebebeb', height: 44 },
     webPreferences: { preload: path.join(__dirname, 'preload.js'), sandbox: true, contextIsolation: true },
   });
   if (z?.big && !process.argv.includes('--hidden')) win.maximize();
@@ -453,7 +478,7 @@ app.whenReady().then(async () => {
   // The mod goes in before the game is ever opened, so BeamNG has its Convoy screen from the start.
   (NO_GAME ? Promise.resolve() : game.running().then(r => { if (!r) installMod(false); }).catch(e => log('mod: ' + e.message)))
     .then(() => game.pictures(library.maps, path.join(DATA, 'maps'), (f, w) => { const i = nativeImage.createFromPath(f), s = i.getSize(); return (s.width > w ? i.resize({ width: w, quality: 'good' }) : i).toJPEG(84); }, !NO_GAME)).then(push);
-  finder.on('change', push);
+  finder.on('change', () => { push(); tellFriends(); });
   finder.start();
   finder.watch(prefs.recents.map(r => r.code));
   if (!NO_GAME) calls.checkConnection().catch(() => {});
@@ -476,10 +501,11 @@ function background() {
 // Out of sight and unused: the right moment for a waiting update.
 setInterval(async () => { if (updater.ready && prefs.background && win && !win.isVisible() && !hosting && !joining && !(await game.running())) { leaving = true; updater.install(); } }, 600e3);
 
-// ---------- invite links: convoy://join/ABCD-EFGH
+// ---------- links: convoy://join/ABCD-EFGH
 if (app.isPackaged && !NO_GAME) app.setAsDefaultProtocolClient('convoy');
 function invited(args) {
-  const url = args.find(a => /^convoy:\/\//i.test(a)), code = url && codes.normalize(url.replace(/^convoy:\/\/(join\/)?/i, '').replace(/\/.*$/, ''));
+  const url = args.find(a => /^convoy:\/\//i.test(a));
+  const code = url && codes.normalize(url.replace(/^convoy:\/\/(join\/)?/i, '').replace(/\/.*$/, ''));
   // The window asks first, so a web page cannot pull anyone into a lobby by itself.
   if (code && win) win.webContents.send('invite', code);
 }

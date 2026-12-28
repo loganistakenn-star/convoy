@@ -16,7 +16,7 @@ const car = { t: 'car', slot: 0, spec: { model: 'etk800', pose: [1, 2, 3, 0, 1, 
   const local = path.join(out, 'pretend'), fmods = path.join(local, 'BeamNG/BeamNG.drive/current/mods'); fs.mkdirSync(fmods, { recursive: true });
   const h = await start('host', 9411); const g = await start('friend', 9412, { LOCALAPPDATA: local, CONVOY_FETCH: '1' });
   await h.until('S && S.loaded'); await g.until('S && S.loaded'); await h.shot(out + '/1-home.png');
-  await h.js(`[...document.querySelectorAll('button')].find(b=>b.textContent==='Open lobby').click()`); await h.until(`document.querySelector('#dlg').open`); await h.shot(out + '/2-name.png');
+  await h.js(`[...document.querySelectorAll('button')].find(b=>b.textContent.includes('Open lobby')).click()`); await h.until(`document.querySelector('#dlg').open`); await h.shot(out + '/2-name.png');
   await h.js(`shut()`); await h.js(`go('settings')`); await wait(400); await h.shot(out + '/3-settings.png'); await h.js(`go('home')`);
   await h.call('set', { playerName: 'Host', lobbyName: 'Friday night cruise', map: '/levels/west_coast_usa/info.json', router: false }); await g.call('set', { playerName: 'Sam' });
   let t = Date.now(); await h.call('openLobby'); await h.until(`S.hosting && S.hosting.phase!=='starting'`, 60000);

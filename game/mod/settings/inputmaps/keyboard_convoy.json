@@ -3,6 +3,8 @@
   "version":1,
   "bindings":[
     {"action":"convoyMenu", "control":"f9"},
-    {"action":"convoyChat", "control":"y"}
+    {"action":"convoyChat", "control":"y"},
+    {"action":"convoyMark", "control":"g"},
+    {"action":"convoyReplay", "control":"k"}
   ]
 }

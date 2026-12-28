@@ -89,7 +89,7 @@ module.exports = async plan => {
     pair(a, b, 'host  '); pair(b, a, 'friend');
   };
   const report = async what => {
-    const read = f => { const s = fs.readFileSync(f, 'utf8').trim().split('\n').slice(-12).map(x => JSON.parse(x)); const last = {}; for (const r of s) last[r.vid] = r; return Object.values(last); };
+    const read = f => { const s = fs.readFileSync(f, 'utf8').trim().split('\n').slice(-40).map(x => JSON.parse(x)).filter(r => r.data?.shape); const last = {}; for (const r of s) last[r.vid] = r; return Object.values(last); };
     await A.call('testReport'); await link2(); await wait(800); const a = read(taps[0]), b = read(taps[1]);
     const d = (own, copy, n) => { if (!own || !copy) return console.log(what, n, 'missing'); const m = new Map(own.data.shape), s = copy.data.shape.map(([c, v]) => Math.abs(v - m.get(c))).filter(x => x < 3000);
       console.log(what.padEnd(18), n, `copy off ${(copy.data.err * 100).toFixed(1)} cm avg ${(copy.data.max * 100).toFixed(0)} worst, shape ${(s.reduce((x, y) => x + y, 0) / s.length / 10).toFixed(1)} cm, speed ${(own.data.speed * 3.6).toFixed(0)}/${(copy.data.speed * 3.6).toFixed(0)}, broken ${own.data.broken}/${copy.data.broken}, damage ${Math.round(own.data.damage)}/${Math.round(copy.data.damage)}, jumps ${copy.data.jumps}, ${copy.data.fps.toFixed(0)} fps`); };

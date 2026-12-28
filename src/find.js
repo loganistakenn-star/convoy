@@ -46,7 +46,7 @@ class Finder extends EventEmitter {
     const r = this.rooms.get(topic.split('/')[1]), m = r && b.length < 65536 && open(r.key, b);
     if (m?.data?.t !== 'info') return;
     const i = m.data.info || {};
-    this.friends.set(r.code, { name: clean(i.name, 40), map: clean(i.mapTitle, 60), players: Number(i.players) || 0, max: Number(i.max) || 0, at: Date.now() });
+    this.friends.set(r.code, { name: clean(i.name, 40), by: clean(i.by, 24), map: clean(i.mapTitle, 60), players: Number(i.players) || 0, max: Number(i.max) || 0, at: Date.now() });
     this.emit('change');
   }
   _public(b) {
