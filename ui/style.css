@@ -86,7 +86,7 @@ input.plate[type=text] { height: 3.5rem; padding: .4rem .5rem 0; font: 700 1.875
 #top .grow { -webkit-app-region: drag; }
 #top > button { align-self: center; }
 .brand { display: flex; align-items: center; gap: .7rem; padding-top: .1rem; font-size: 1.625rem; font-weight: 900; line-height: 1; }
-.brand::before { content: ""; width: 1.35rem; height: 1.35rem; margin-top: -.15rem; background: linear-gradient(90deg, var(--orange) 0 52%, transparent 52% 68%, var(--orange) 68%); transform: skewX(var(--slant)); }
+.brand::before { content: ""; width: 1.8rem; height: 1.8rem; margin-top: -.15rem; background: center / contain no-repeat url(mark.svg); }
 nav { display: flex; }
 nav button { min-width: 0; padding: .2rem 1.1rem 0; border-radius: 0; background: none; color: var(--dim); font: 700 1.125rem/1 var(--head); }
 nav button:hover { background: none; color: var(--text); }
